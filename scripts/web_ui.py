@@ -86,12 +86,13 @@ def start_job(kind, command, log, **info):
     log.parent.mkdir(parents=True, exist_ok=True)
     shell = f'{shlex.join(command)}; echo "{EXIT_MARK} $?"'
     with log.open('a', encoding='utf-8') as f:
+        offset = f.tell()  # logs such as login logs are reused; this job's output starts here
         f.write(f'$ {shlex.join(command)}\n')
         f.flush()
         proc = subprocess.Popen(['sh', '-c', shell], cwd=ROOT, stdout=f, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL, start_new_session=True, env=store.environ())
     job = {'id': f'{kind}-{int(time.time() * 1000)}', 'kind': kind, 'pid': proc.pid, 'run': RUN_ID,
-           'log': rel(log), 'started': now().isoformat(timespec='seconds'), **info}
+           'log': rel(log), 'offset': offset, 'started': now().isoformat(timespec='seconds'), **info}
     with _lock:
         jobs = load_jobs()
         jobs.append(job)
@@ -122,9 +123,17 @@ def tail(path, lines=12):
     return '\n'.join(line for line in text.splitlines()[-lines:] if 'Container ' not in line)
 
 
-def job_status(job):
+def job_output(job):
     log = ROOT / job['log']
-    text = log.read_text(encoding='utf-8', errors='replace') if log.exists() else ''
+    if not log.exists():
+        return ''
+    with log.open('rb') as f:
+        f.seek(job.get('offset', 0))
+        return f.read().decode('utf-8', errors='replace')
+
+
+def job_status(job):
+    text = job_output(job)
     match = re.search(rf'^{EXIT_MARK} (\d+)$', text, re.M)
     if match:
         code = int(match.group(1))
@@ -546,7 +555,7 @@ def auth_status(name, platform):
     if not job:
         return None
     status, code = job_status(job)
-    text = tail(ROOT / job['log'], 40)
+    text = '\n'.join(job_output(job).splitlines()[-40:])
     url = re.search(r'https://(?:accounts\.google\.com|www\.tiktok\.com)/\S+', text)
     lines = [l for l in text.splitlines() if not l.startswith(('$ ', EXIT_MARK, 'Please visit'))]
     return {'status': status, 'exit_code': code, 'url': url.group(0) if url and status == 'running' else None,
