@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Produce three news videos with Codex; validate before optional scheduling."""
+"""Produce three news videos with Codex or Claude; validate before optional scheduling."""
 import argparse
 import datetime as dt
 import json
@@ -13,6 +13,12 @@ from add_backsound import mix, TRACK
 
 ROOT = Path(__file__).resolve().parent.parent
 ZONE = ZoneInfo('Asia/Jakarta')
+AGENTS = {
+    'codex': ['codex', '--search', 'exec', '--dangerously-bypass-approvals-and-sandbox',
+              '--no-subagents', '--skip-git-repo-check', '-C', '/workspace'],
+    'claude': ['claude', '-p', '--dangerously-skip-permissions',
+               '--disallowedTools', 'Task', '--add-dir', '/opt/lemo-opuscar'],
+}
 
 
 def main():
@@ -22,7 +28,11 @@ def main():
     parser.add_argument('--public-now', action='store_true', help='Publish validated videos immediately')
     parser.add_argument('--batch', help='Optional batch identifier for an additional run on the same day')
     parser.add_argument('--single', action='store_true', help='Generate one local preview')
+    parser.add_argument('--agent', choices=sorted(AGENTS), default=os.environ.get('AUTOMATION_AGENT', 'codex'),
+                        help='Production agent (default: AUTOMATION_AGENT or codex)')
     args = parser.parse_args()
+    if args.agent not in AGENTS:
+        parser.error(f'Unknown agent {args.agent!r}; choose from {", ".join(sorted(AGENTS))}')
     if args.single and (args.upload or args.public_now or not args.batch):
         parser.error('--single requires a separate --batch and local output')
     if not TRACK.is_file():
@@ -44,10 +54,11 @@ Work inside {out} and create separate directories story-1, story-2, story-3. Avo
         prompt += ' Only one film. Use richly illustrated moving scenes, layered depth and closeups, no slideshow. Avoid depicting public figures or copyrighted characters. Use the existing Python venv. No upload.'
     log = out / 'production.log'
     with log.open('w', encoding='utf-8') as f:
-        result = subprocess.run(['codex', '--search', 'exec', '--dangerously-bypass-approvals-and-sandbox',
-                                 '--no-subagents', '--skip-git-repo-check', '-C', '/workspace', prompt], stdout=f, stderr=subprocess.STDOUT)
+        f.write(f'Agent: {args.agent}\n')
+        f.flush()
+        result = subprocess.run(AGENTS[args.agent] + [prompt], cwd='/workspace', stdout=f, stderr=subprocess.STDOUT)
     if result.returncode:
-        raise SystemExit(f'Production failed (exit {result.returncode}); see {log}')
+        raise SystemExit(f'Production failed with {args.agent} (exit {result.returncode}); see {log}')
     manifests = [out / f'story-{i}' / 'manifest.json' for i in range(1, 2 if args.single else 4)]
     for manifest in manifests:
         data = validate(manifest)

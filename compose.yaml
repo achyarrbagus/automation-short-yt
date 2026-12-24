@@ -34,6 +34,7 @@ services:
       AUTOMATION_TIMEZONE: Asia/Jakarta
       AUTOMATION_HOUR: "8"
       AUTOMATION_MINUTE: "0"
+      AUTOMATION_AGENT: ${AUTOMATION_AGENT:-codex}
     volumes:
       - ./:/workspace
       - ${HOME}/.codex/auth.json:/root/.codex/auth.json:ro
