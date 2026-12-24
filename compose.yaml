@@ -24,22 +24,28 @@ services:
       - ${HOME}/.local/share/opencode/auth.json:/root/.local/share/opencode/auth.json:ro
     profiles: ["automation"]
 
-  scheduler:
+  # The studio app: web UI, production engine and daily scheduler in one container.
+  app:
     image: animation-short-automation:latest
     build: .
     working_dir: /workspace
+    init: true
     env_file:
       - path: .env
         required: false
     environment:
       AUTOMATION_TIMEZONE: Asia/Jakarta
-      AUTOMATION_HOUR: "8"
-      AUTOMATION_MINUTE: "0"
       AUTOMATION_AGENT: ${AUTOMATION_AGENT:-codex}
+      OAUTH_BIND_ADDR: 0.0.0.0
+      OAUTH_NO_BROWSER: "1"
+      YOUTUBE_OAUTH_PORT: "8766"
+    ports:
+      - "127.0.0.1:8765:8765"
+      - "127.0.0.1:8766:8766"
+      - "127.0.0.1:${TIKTOK_REDIRECT_PORT:-3455}:${TIKTOK_REDIRECT_PORT:-3455}"
     volumes:
       - ./:/workspace
       - ${HOME}/.codex/auth.json:/root/.codex/auth.json:ro
       - ${HOME}/.local/share/opencode/auth.json:/root/.local/share/opencode/auth.json:ro
-    entrypoint: ["python", "scripts/scheduler.py"]
+    entrypoint: ["python", "-u", "scripts/web_ui.py", "--host", "0.0.0.0", "--port", "8765"]
     restart: unless-stopped
-    profiles: ["scheduler"]

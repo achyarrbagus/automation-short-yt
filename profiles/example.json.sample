@@ -1,0 +1,14 @@
+{
+  "label": "@channel_kedua",
+  "channel_id": "",
+  "topic": "surprising, verified world history facts",
+  "language": "Indonesian",
+  "brief": "Explain one historical event per video with dates and places; no politics of living persons.",
+  "category_id": "27",
+  "language_code": "id",
+  "elevenlabs_voice_id": "",
+  "slots": ["11:00", "15:00", "20:00"],
+  "auto": false,
+  "hour": 9,
+  "minute": 0
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Produce three news videos with Codex or Claude; validate before optional scheduling."""
+"""Produce three videos for one channel profile with an agent; validate before optional scheduling."""
 import argparse
 import datetime as dt
 import json
@@ -10,6 +10,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 from validate_video import validate
 from add_backsound import mix, TRACK
+import profiles
+import store
 
 ROOT = Path(__file__).resolve().parent.parent
 ZONE = ZoneInfo('Asia/Jakarta')
@@ -25,21 +27,31 @@ AGENTS = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--date', default=dt.datetime.now(ZONE).date().isoformat())
+    parser.add_argument('--profile', help='Channel profile name (optional when only one exists)')
     parser.add_argument('--upload', action='store_true', help='Schedule validated videos on YouTube')
     parser.add_argument('--public-now', action='store_true', help='Publish validated videos immediately')
     parser.add_argument('--batch', help='Optional batch identifier for an additional run on the same day')
     parser.add_argument('--single', action='store_true', help='Generate one local preview')
-    parser.add_argument('--agent', choices=sorted(AGENTS), default=os.environ.get('AUTOMATION_AGENT', 'codex'),
-                        help='Production agent (default: AUTOMATION_AGENT or codex)')
+    parser.add_argument('--agent', choices=sorted(AGENTS), default=store.setting('AUTOMATION_AGENT', 'codex'),
+                        help='Production agent (default: AUTOMATION_AGENT setting or codex)')
     args = parser.parse_args()
     if args.agent not in AGENTS:
         parser.error(f'Unknown agent {args.agent!r}; choose from {", ".join(sorted(AGENTS))}')
     if args.single and (args.upload or args.public_now or not args.batch):
         parser.error('--single requires a separate --batch and local output')
+    if not args.profile:
+        available = profiles.names()
+        if len(available) != 1:
+            parser.error(f'--profile is required; choose from {", ".join(available) or "none (add one in the app)"}')
+        args.profile = available[0]
+    try:
+        profile = profiles.load(args.profile)
+    except ValueError as error:
+        parser.error(str(error))
     if not TRACK.is_file():
         raise SystemExit('Backsound asset missing; cannot start production')
     date = dt.date.fromisoformat(args.date)
-    out = ROOT / 'outputs' / date.isoformat()
+    out = profile['outputs'] / date.isoformat()
     if args.batch:
         if not args.batch.replace('-', '').isalnum():
             parser.error('Batch identifier may contain only letters, digits and hyphens')
@@ -47,21 +59,26 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     if any(out.glob('story-*/upload-state.json')):
         raise SystemExit('Upload state exists for this date; inspect before retrying to prevent duplicates.')
-    prompt = f'''Create three DIFFERENT recent, verified technology or AI news videos in Indonesian.
-Use current web search and check important factual claims against at least two credible sources per story; never invent sources or claims. Focus on reporting original and event dates. Select an appropriate Lemo-Opuscar style for each story from /opt/lemo-opuscar/styles; follow /opt/lemo-opuscar/AGENTS.md and DIRECTOR.md, with these explicit user requirements taking precedence: choose styles and topics yourself without stopping for approval; 3 separate vertical 1080x1920 videos approximately 75 seconds each; use only ElevenLabs voice via python3 /workspace/scripts/elevenlabs_voice.py; do not generate or include any music, sound effects, or other audio. Do not access YouTube or publish anything. Do not create or reconstruct third-party music.
-Work inside {out} and create separate directories story-1, story-2, story-3. Avoid duplicating any previously produced stories in /workspace/outputs. Open each video with a compelling, accurate 3–5 second hook in the narration and on-screen text, grounded in the verified story and without exaggeration. Keep the visuals engaging throughout: build a sequence of varied shots and meaningful visual changes every 2–4 seconds, timed to the narration. Use topic-specific illustrated objects, diagrams, visual comparisons, kinetic typography, animated camera moves, layered depth and purposeful transitions where the chosen style permits. Avoid static title cards or a single diagram remaining unchanged for long stretches. Show the story through changing illustrations and clear visual metaphors, not just captions on an empty background. Keep captions readable and avoid visual clutter; do not invent documentary footage or portray unverified events as real. Before final render, inspect representative frames across the whole timeline and fix sparse or repetitive sections. Render each MP4 with ElevenLabs narration and readable Indonesian captions; create script and treatment and document sources. In each story folder produce manifest.json with JSON keys title, description, video, sources and publish_at. video is a relative path to an MP4 inside that folder. sources is an array of at least two full source URLs included verbatim in description. title <=100 characters, description <=5000 characters. For publish_at use the following fallback WIB slots on {date.isoformat()}: 12:00, 16:00, 19:00 respectively, advancing to the next day if necessary; these are provisional, not proven optimal. Ensure future publication times. Check each with python3 /workspace/scripts/validate_video.py <manifest>. If verification or rendering fails, report failure; do not fabricate results. Never output credentials.'''
+    topic, language = profile['topic'], profile['language']
+    slots = ', '.join(profile['slots'])
+    prompt = f'''Create three DIFFERENT {topic} videos in {language}.
+Use current web search and check important factual claims against at least two credible sources per story; never invent sources or claims. {profile['brief']} Select an appropriate Lemo-Opuscar style for each story from /opt/lemo-opuscar/styles; follow /opt/lemo-opuscar/AGENTS.md and DIRECTOR.md, with these explicit user requirements taking precedence: choose styles and topics yourself without stopping for approval; 3 separate vertical 1080x1920 videos approximately 75 seconds each; use only ElevenLabs voice via python3 /workspace/scripts/elevenlabs_voice.py; do not generate or include any music, sound effects, or other audio. Do not access YouTube or publish anything. Do not create or reconstruct third-party music.
+Work inside {out} and create separate directories story-1, story-2, story-3. Avoid duplicating any previously produced stories in {profile['outputs']}. Open each video with a compelling, accurate 3–5 second hook in the narration and on-screen text, grounded in the verified story and without exaggeration. Keep the visuals engaging throughout: build a sequence of varied shots and meaningful visual changes every 2–4 seconds, timed to the narration. Use topic-specific illustrated objects, diagrams, visual comparisons, kinetic typography, animated camera moves, layered depth and purposeful transitions where the chosen style permits. Avoid static title cards or a single diagram remaining unchanged for long stretches. Show the story through changing illustrations and clear visual metaphors, not just captions on an empty background. Keep captions readable and avoid visual clutter; do not invent documentary footage or portray unverified events as real. Before final render, inspect representative frames across the whole timeline and fix sparse or repetitive sections. Render each MP4 with ElevenLabs narration and readable {language} captions; create script and treatment and document sources. In each story folder produce manifest.json with JSON keys title, description, video, sources and publish_at. video is a relative path to an MP4 inside that folder. sources is an array of at least two full source URLs included verbatim in description. title <=100 characters, description <=5000 characters. For publish_at use the following fallback WIB slots on {date.isoformat()}: {slots} respectively, advancing to the next day if necessary; these are provisional, not proven optimal. Ensure future publication times. Check each with python3 /workspace/scripts/validate_video.py <manifest>. If verification or rendering fails, report failure; do not fabricate results. Never output credentials.'''
     if args.single:
-        prompt = prompt.replace('three DIFFERENT recent, verified technology or AI news videos','ONE recent verified technology or AI news video').replace('3 separate vertical','one vertical').replace('create separate directories story-1, story-2, story-3','create ONLY story-1').replace('12:00, 16:00, 19:00 respectively','19:00')
+        prompt = prompt.replace(f'three DIFFERENT {topic} videos', f'ONE {topic} video').replace('3 separate vertical','one vertical').replace('create separate directories story-1, story-2, story-3','create ONLY story-1').replace(f'{slots} respectively', profile['slots'][-1])
         prompt += ' Only one film. Use richly illustrated moving scenes, layered depth and closeups, no slideshow. Avoid depicting public figures or copyrighted characters. Use the existing Python venv. No upload.'
     log = out / 'production.log'
     with log.open('w', encoding='utf-8') as f:
-        f.write(f'Agent: {args.agent}\n')
+        f.write(f'Agent: {args.agent}\nProfile: {profile["name"]}\n')
         f.flush()
         command = list(AGENTS[args.agent])
         if args.agent == 'opencode' and os.environ.get('OPENCODE_MODEL'):
             command += ['--model', os.environ['OPENCODE_MODEL']]
+        env = store.environ()  # settings saved in the app win over .env
+        if profile['elevenlabs_voice_id']:
+            env['ELEVENLABS_VOICE_ID'] = profile['elevenlabs_voice_id']
         result = subprocess.run(command + [prompt], cwd='/workspace', stdin=subprocess.DEVNULL,
-                                stdout=f, stderr=subprocess.STDOUT)
+                                stdout=f, stderr=subprocess.STDOUT, env=env)
     if result.returncode:
         raise SystemExit(f'Production failed with {args.agent} (exit {result.returncode}); see {log}')
     manifests = [out / f'story-{i}' / 'manifest.json' for i in range(1, 2 if args.single else 4)]
@@ -77,10 +94,17 @@ Work inside {out} and create separate directories story-1, story-2, story-3. Avo
         print(f'Validated {len(manifests)} videos in {out}; no videos uploaded')
         return
     for manifest in manifests:
-        command = [sys.executable, str(ROOT / 'scripts/upload_youtube.py')]
+        command = [sys.executable, str(ROOT / 'scripts/upload_youtube.py'), '--profile', profile['name']]
         if args.public_now:
             command.append('--public-now')
         subprocess.run(command + [str(manifest)], check=True)
+    if not (profile['tiktok'] or {}).get('open_id'):
+        return
+    # TikTok drafts wait in the creator's inbox; a failure there must not undo the YouTube uploads.
+    failed = [m for m in manifests if subprocess.run([sys.executable, str(ROOT / 'scripts/tiktok.py'), 'upload',
+              '--profile', profile['name'], str(m)]).returncode]
+    if failed:
+        raise SystemExit(f'TikTok draft upload failed for {len(failed)} video(s)')
 
 
 if __name__ == '__main__':

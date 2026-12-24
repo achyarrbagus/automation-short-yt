@@ -9,21 +9,25 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 from validate_video import validate
-
-ROOT = Path(__file__).resolve().parent.parent
-TOKEN = ROOT / 'credentials' / 'youtube-token.json'
-# Channel ID, not handle: handles can be renamed (@clipper_kecil is now @shorttku).
-CHANNEL_ID = 'UCObelJAp5scW9P6Iey80H3A'
+import profiles
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('manifest', type=Path)
+    p.add_argument('--profile', required=True, help='Channel profile name')
     mode = p.add_mutually_exclusive_group()
     mode.add_argument('--private-test', action='store_true', help='Upload as private without a publication schedule')
     mode.add_argument('--public-now', action='store_true', help='Publish immediately')
     args = p.parse_args()
+    profile = profiles.load(args.profile)
+    # Channel ID, not handle: handles can be renamed (@clipper_kecil is now @shorttku).
+    channel_id = profile['channel_id']
+    if not channel_id:
+        raise SystemExit(f'Profile {profile["name"]} has no channel_id; run youtube_auth.py --profile {profile["name"]}')
     manifest = args.manifest.resolve()
+    if profiles.owner(manifest) != profile['name']:
+        raise SystemExit(f'Manifest is not inside the outputs of profile {profile["name"]}')
     data = validate(manifest)
     state = manifest.with_name('private-test-state.json' if args.private_test else 'upload-state.json')
     if state.exists():
@@ -34,13 +38,13 @@ def main():
     video = (manifest.parent / data['video']).resolve()
     if not video.is_file() or video.stat().st_size == 0:
         raise SystemExit('Video missing or empty')
-    creds = Credentials.from_authorized_user_file(str(TOKEN))
+    creds = Credentials.from_authorized_user_file(str(profile['token']))
     youtube = build('youtube', 'v3', credentials=creds)
     channels = youtube.channels().list(part='snippet', mine=True).execute().get('items', [])
-    if len(channels) != 1 or channels[0]['id'] != CHANNEL_ID:
-        raise SystemExit(f'Authorized channel is not {CHANNEL_ID}')
+    if len(channels) != 1 or channels[0]['id'] != channel_id:
+        raise SystemExit(f'Authorized channel is not {channel_id}')
     body = {'snippet': {'title': data['title'], 'description': data['description'],
-                        'tags': data.get('tags', []), 'categoryId': '28', 'defaultLanguage': 'id'},
+                        'tags': data.get('tags', []), 'categoryId': profile['category_id'], 'defaultLanguage': profile['language_code']},
             'status': {'privacyStatus': 'private', 'publishAt': when.astimezone(dt.timezone.utc).isoformat().replace('+00:00','Z'),
                        'selfDeclaredMadeForKids': False}}
     if args.private_test or args.public_now:
