@@ -18,6 +18,7 @@ AGENTS = {
               '--no-subagents', '--skip-git-repo-check', '-C', '/workspace'],
     'claude': ['claude', '-p', '--dangerously-skip-permissions',
                '--disallowedTools', 'Task', '--add-dir', '/opt/lemo-opuscar'],
+    'opencode': ['opencode', 'run', '--auto', '--archived', '--standalone'],
 }
 
 
@@ -56,7 +57,10 @@ Work inside {out} and create separate directories story-1, story-2, story-3. Avo
     with log.open('w', encoding='utf-8') as f:
         f.write(f'Agent: {args.agent}\n')
         f.flush()
-        result = subprocess.run(AGENTS[args.agent] + [prompt], cwd='/workspace', stdout=f, stderr=subprocess.STDOUT)
+        command = list(AGENTS[args.agent])
+        if args.agent == 'opencode' and os.environ.get('OPENCODE_MODEL'):
+            command += ['--model', os.environ['OPENCODE_MODEL']]
+        result = subprocess.run(command + [prompt], cwd='/workspace', stdout=f, stderr=subprocess.STDOUT)
     if result.returncode:
         raise SystemExit(f'Production failed with {args.agent} (exit {result.returncode}); see {log}')
     manifests = [out / f'story-{i}' / 'manifest.json' for i in range(1, 2 if args.single else 4)]

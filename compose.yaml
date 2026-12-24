@@ -21,6 +21,7 @@ services:
     volumes:
       - ./:/workspace
       - ${HOME}/.codex/auth.json:/root/.codex/auth.json:ro
+      - ${HOME}/.local/share/opencode/auth.json:/root/.local/share/opencode/auth.json:ro
     profiles: ["automation"]
 
   scheduler:
@@ -38,6 +39,7 @@ services:
     volumes:
       - ./:/workspace
       - ${HOME}/.codex/auth.json:/root/.codex/auth.json:ro
+      - ${HOME}/.local/share/opencode/auth.json:/root/.local/share/opencode/auth.json:ro
     entrypoint: ["python", "scripts/scheduler.py"]
     restart: unless-stopped
     profiles: ["scheduler"]

@@ -7,4 +7,5 @@ WORKDIR /workspace
 COPY requirements.txt /tmp/requirements.txt
 RUN python3 -m venv /opt/app-venv && /opt/app-venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt -r /opt/lemo-opuscar/requirements.txt && ln -s /opt/app-venv /opt/lemo-opuscar/.venv
 ENV PATH="/opt/app-venv/bin:${PATH}"
+RUN npm install --global @opencode/cli@2.5.1
 ENTRYPOINT ["python", "scripts/run_daily.py"]
