@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Local web UI: generate videos, watch progress, review results, upload and control the scheduler.
+"""Studio app: per channel profile, generate videos, watch progress, review, upload and run the daily scheduler.
 
-Runs on the host (not in Docker) and drives the same `docker compose` commands used manually.
-Listens on 127.0.0.1 only; meant for a single local user.
+Runs as one container (`docker compose up -d app`) next to the production engine and calls its scripts
+directly; the scheduler is a thread in this process. Published on 127.0.0.1 only; meant for a single local user.
 """
 import argparse
 import datetime as dt
+import fcntl
 import json
 import mimetypes
 import os
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -25,13 +27,21 @@ OUTPUTS = ROOT / 'outputs'
 JOBS = OUTPUTS / 'ui-jobs.json'
 ZONE = ZoneInfo('Asia/Jakarta')
 AGENTS = ('claude', 'codex', 'opencode')
-COMPOSE = ['docker', 'compose', '--profile', 'automation']
 EXIT_MARK = 'UI_EXIT'
 sys.path.insert(0, str(ROOT / 'scripts'))
 from validate_video import validate  # noqa: E402
+import profiles  # noqa: E402
+import store  # noqa: E402
+import tiktok  # noqa: E402
+import scheduler as daily  # noqa: E402
 
 _lock = threading.Lock()
 _cache = {}
+# Jobs of an earlier app run died with its container; their pids may be reused by now.
+RUN_ID = uuid.uuid4().hex
+SCHEDULER = OUTPUTS / 'scheduler.json'
+SCHEDULER_HERE = False
+_scheduler_lock = None
 
 
 def now():
@@ -73,8 +83,8 @@ def start_job(kind, command, log, **info):
         f.write(f'$ {shlex.join(command)}\n')
         f.flush()
         proc = subprocess.Popen(['sh', '-c', shell], cwd=ROOT, stdout=f, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, start_new_session=True)
-    job = {'id': f'{kind}-{int(time.time() * 1000)}', 'kind': kind, 'pid': proc.pid,
+                                stdin=subprocess.DEVNULL, start_new_session=True, env=store.environ())
+    job = {'id': f'{kind}-{int(time.time() * 1000)}', 'kind': kind, 'pid': proc.pid, 'run': RUN_ID,
            'log': rel(log), 'started': now().isoformat(timespec='seconds'), **info}
     with _lock:
         jobs = load_jobs()
@@ -113,7 +123,7 @@ def job_status(job):
     if match:
         code = int(match.group(1))
         return ('done' if code == 0 else 'failed'), code
-    if pid_alive(job['pid']):
+    if job.get('run') == RUN_ID and pid_alive(job['pid']):
         return 'running', None
     return 'stopped', None
 
@@ -185,7 +195,7 @@ def story_info(story):
     has_video = video.is_file() and video.suffix.lower() == '.mp4'
     poster = next((p for p in (story / 'poster.jpg', story / 'review.jpg') if p.exists()), None)
     uploads = {}
-    for name in ('upload-state.json', 'private-test-state.json'):
+    for name in ('upload-state.json', 'private-test-state.json', tiktok.STATE_FILE):
         state = read_json(story / name) if (story / name).exists() else None
         if state:
             uploads[name] = state
@@ -199,27 +209,29 @@ def story_info(story):
         'duration': probe_duration(video) if has_video else None,
         'valid': validation(manifest) if has_video else 'video tidak ada di folder ini',
         'uploads': uploads,
+        'caption': tiktok.caption(data) if data.get('title') and data.get('description') else '',
         'uploading': bool(running_job(lambda j: j['kind'] == 'upload' and j.get('manifest') == rel(manifest))),
     })
     return info
 
 
-def batch_dirs():
+def batch_dirs(profile):
+    base = profile['outputs']
     dirs = []
-    for day in sorted(OUTPUTS.glob('[0-9][0-9][0-9][0-9]-*'), reverse=True):
+    for day in sorted(base.glob('[0-9][0-9][0-9][0-9]-*'), reverse=True):
         for d in [day, *sorted(day.glob('batch-*'))]:
             if any(d.glob('story-*')) or (d / 'production.log').exists():
                 dirs.append(d)
-    for archived in sorted(OUTPUTS.glob('archive-*/*')):
+    for archived in sorted(base.glob('archive-*/*')):
         if any(archived.glob('story-*')):
             dirs.append(archived)
     return dirs
 
 
-def batches():
+def batches(profile):
     jobs = {j.get('batch_dir'): j for j in load_jobs() if j['kind'] == 'generate'}
     result = []
-    for d in batch_dirs():
+    for d in batch_dirs(profile):
         r = rel(d)
         stories = [story_info(s) for s in sorted(d.glob('story-*')) if s.is_dir()]
         job = jobs.get(r)
@@ -261,10 +273,10 @@ def agent_from_log(log):
     return first.split(':', 1)[1].strip() if first.startswith('Agent:') else None
 
 
-def uploads_log():
+def uploads_log(profile):
     out = []
     for job in reversed(load_jobs()):
-        if job['kind'] != 'upload':
+        if job['kind'] != 'upload' or profiles.owner(ROOT / job['manifest']) != profile['name']:
             continue
         status, code = job_status(job)
         out.append({'manifest': job['manifest'], 'mode': job['mode'], 'status': status, 'exit_code': code,
@@ -274,77 +286,63 @@ def uploads_log():
 
 # ---------- scheduler ----------
 
-def env_value(key, default=None):
-    env = ROOT / '.env'
-    if env.exists():
-        for line in env.read_text(encoding='utf-8').splitlines():
-            if line.startswith(key + '='):
-                return line.split('=', 1)[1].strip() or default
-    return os.environ.get(key, default)
+def scheduler_enabled():
+    return bool((read_json(SCHEDULER) or {}).get('enabled'))
 
 
-def docker(*args, timeout=30):
-    try:
-        return subprocess.run(['docker', *args], cwd=ROOT, capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.SubprocessError) as error:
-        return subprocess.CompletedProcess(args, 1, '', str(error))
-
-
-def scheduler():
-    ps = docker('compose', '--profile', 'scheduler', 'ps', '-a', '--format', 'json', 'scheduler')
-    state = 'tidak ada'
-    for line in ps.stdout.splitlines():
-        try:
-            item = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        state = item.get('State', state)
-    own = f'{ROOT.name}-scheduler-1'
-    others = [n for n in docker('ps', '--format', '{{.Names}}').stdout.split()
-              if n.endswith('-scheduler-1') and n != own]
-    last = read_json(OUTPUTS / 'scheduler-state.json') or {}
-    hour = int(env_value('AUTOMATION_HOUR', '8'))
+def scheduler_info(profile):
     today = now().date().isoformat()
-    runs_now = now().hour >= hour and last.get('date') != today
-    return {'state': state, 'last': last, 'agent': env_value('AUTOMATION_AGENT', 'codex'), 'hour': hour,
-            'others': others, 'runs_immediately': runs_now}
+
+    def due_now(p):
+        at = now().replace(hour=int(p['hour']), minute=int(p['minute']), second=0, microsecond=0)
+        return now() >= at and (read_json(p['outputs'] / 'scheduler-state.json') or {}).get('date') != today
+
+    auto = [p for p in profiles.all_profiles() if p['auto']]
+    last = read_json(profile['outputs'] / 'scheduler-state.json') or {}
+    return {'state': 'running' if scheduler_enabled() else 'stopped', 'here': SCHEDULER_HERE, 'current': daily.current,
+            'last': last, 'agent': store.setting('AUTOMATION_AGENT', 'codex'),
+            'auto': profile['auto'], 'hour': int(profile['hour']), 'minute': int(profile['minute']),
+            'due_now': due_now(profile), 'auto_profiles': [p['label'] for p in auto],
+            'runs_immediately': [p['label'] for p in auto if due_now(p)]}
 
 
 def scheduler_action(action):
-    if action == 'start':
-        if scheduler()['others']:
-            raise ValueError('Scheduler lain sedang jalan; matikan dulu supaya tidak ada upload ganda')
-        result = docker('compose', '--profile', 'scheduler', 'up', '-d', 'scheduler', timeout=300)
-    else:
-        result = docker('compose', '--profile', 'scheduler', 'stop', 'scheduler', timeout=120)
-    if result.returncode:
-        raise ValueError((result.stderr or result.stdout).strip()[-500:])
+    SCHEDULER.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SCHEDULER.with_suffix('.tmp')
+    tmp.write_text(json.dumps({'enabled': action == 'start'}), encoding='utf-8')
+    os.replace(tmp, SCHEDULER)
 
 
 # ---------- actions ----------
 
-def generate(agent, count):
+def generate(profile, agent, count):
     if agent not in AGENTS or count not in (1, 3):
         raise ValueError('Agent atau jumlah tidak valid')
     if running_job(lambda j: j['kind'] == 'generate'):
         raise ValueError('Masih ada produksi yang berjalan; tunggu selesai dulu')
     stamp = now()
     batch = f'ui-{agent}-{stamp:%H%M%S}'
-    batch_dir = OUTPUTS / stamp.date().isoformat() / f'batch-{batch}'
-    command = [*COMPOSE, 'run', '--rm', 'automation', '--date', stamp.date().isoformat(),
+    batch_dir = profile['outputs'] / stamp.date().isoformat() / f'batch-{batch}'
+    command = [sys.executable, '-u', 'scripts/run_daily.py', '--date', stamp.date().isoformat(), '--profile', profile['name'],
                '--batch', batch, '--agent', agent] + (['--single'] if count == 1 else [])
     return start_job('generate', command, batch_dir / 'ui-run.log', agent=agent, count=count,
-                     batch_dir=rel(batch_dir))
+                     batch_dir=rel(batch_dir), profile=profile['name'])
 
 
-def upload(manifest_rel, mode):
+def upload(profile, manifest_rel, mode):
     flags = {'private': ['--private-test'], 'schedule': [], 'public': ['--public-now']}
-    if mode not in flags:
+    if mode not in flags and mode != 'tiktok':
         raise ValueError('Mode upload tidak valid')
     manifest = inside_outputs(manifest_rel)
     if manifest.name != 'manifest.json' or not manifest.is_file():
         raise ValueError('Manifest tidak ditemukan')
-    if manifest_rel.startswith('outputs/archive-'):
+    if profiles.owner(manifest) != profile['name']:
+        raise ValueError(f'Video ini bukan milik profile {profile["label"]}')
+    if mode == 'tiktok':
+        return upload_tiktok(profile, manifest, manifest_rel)
+    if not profile['channel_id'] or not profile['token'].exists():
+        raise ValueError(f'Profile {profile["label"]} belum diotorisasi; jalankan youtube_auth.py --profile {profile["name"]}')
+    if any(part.startswith('archive-') for part in Path(manifest_rel).parts):
         raise ValueError('Video arsip tidak bisa diunggah dari sini')
     state = manifest.with_name('private-test-state.json' if mode == 'private' else 'upload-state.json')
     if state.exists():
@@ -359,9 +357,122 @@ def upload(manifest_rel, mode):
             raise ValueError('publish_at di manifest tidak valid')
         if when <= dt.datetime.now(dt.timezone.utc):
             raise ValueError(f'Jadwal {publish} sudah lewat; pilih private atau public')
-    command = [*COMPOSE, 'run', '--rm', '--entrypoint', 'python', 'automation',
-               'scripts/upload_youtube.py', *flags[mode], manifest_rel]
-    return start_job('upload', command, manifest.with_name('ui-upload.log'), manifest=manifest_rel, mode=mode)
+    command = [sys.executable, '-u', 'scripts/upload_youtube.py', '--profile', profile['name'], *flags[mode], manifest_rel]
+    return start_job('upload', command, manifest.with_name('ui-upload.log'), manifest=manifest_rel, mode=mode,
+                     profile=profile['name'])
+
+
+def tiktok_linked(profile):
+    return bool((profile['tiktok'] or {}).get('open_id')) and tiktok.token_path(profile).exists()
+
+
+def upload_tiktok(profile, manifest, manifest_rel):
+    if not tiktok_linked(profile):
+        raise ValueError(f'TikTok {profile["label"]} belum login')
+    if any(part.startswith('archive-') for part in Path(manifest_rel).parts):
+        raise ValueError('Video arsip tidak bisa diunggah dari sini')
+    if manifest.with_name(tiktok.STATE_FILE).exists():
+        raise ValueError('Video ini sudah pernah dikirim ke TikTok')
+    if running_job(lambda j: j['kind'] == 'upload' and j.get('manifest') == manifest_rel):
+        raise ValueError('Upload video ini sedang berjalan')
+    command = [sys.executable, '-u', 'scripts/tiktok.py', 'upload', '--profile', profile['name'], manifest_rel]
+    return start_job('upload', command, manifest.with_name('ui-tiktok.log'), manifest=manifest_rel, mode='tiktok',
+                     profile=profile['name'])
+
+
+def set_auto(profile, on):
+    if on and not (profile['channel_id'] and profile['token'].exists()):
+        raise ValueError(f'Profile {profile["label"]} belum diotorisasi; jalankan youtube_auth.py --profile {profile["name"]}')
+    profiles.update(profile['name'], auto=bool(on))
+
+
+CATEGORIES = {'1': 'Film & Animation', '10': 'Music', '17': 'Sports', '19': 'Travel & Events', '20': 'Gaming',
+              '22': 'People & Blogs', '23': 'Comedy', '24': 'Entertainment', '25': 'News & Politics',
+              '26': 'Howto & Style', '27': 'Education', '28': 'Science & Technology'}
+
+
+def profile_fields(data, name):
+    """Fields the add/edit form controls; everything else in a profile is left as it is."""
+    topic = str(data.get('topic', '')).strip()
+    if not topic:
+        raise ValueError('Niche (topic) wajib diisi')
+    category = str(data.get('category_id', '28'))
+    if category not in CATEGORIES:
+        raise ValueError('Kategori tidak valid')
+    try:
+        hour, minute = (int(x) for x in str(data.get('time', '08:00')).split(':'))
+    except ValueError:
+        raise ValueError('Jam produksi tidak valid')
+    return {'label': str(data.get('label', '')).strip() or name, 'topic': topic,
+            'language': str(data.get('language', '')).strip() or 'Indonesian', 'brief': str(data.get('brief', '')).strip(),
+            'category_id': category, 'language_code': str(data.get('language_code', '')).strip() or 'id',
+            'elevenlabs_voice_id': str(data.get('elevenlabs_voice_id', '')).strip(),
+            'slots': [str(x).strip() for x in data.get('slots', [])], 'hour': hour, 'minute': minute}
+
+
+def create_profile(data):
+    name = profiles.check_name(str(data.get('name', '')).strip())
+    profiles.create(name, {**profile_fields(data, name), 'channel_id': '', 'auto': False})
+    return profiles.load(name)
+
+
+def save_settings(values):
+    if not isinstance(values, dict):
+        raise ValueError('Pengaturan tidak valid')
+    agent = values.get('AUTOMATION_AGENT')
+    if agent and agent not in AGENTS:
+        raise ValueError('Agent tidak valid')
+    store.save_settings(values)
+
+
+def delete_profile(profile):
+    # Only a profile that never authorized and never produced anything; others are edited by hand.
+    if profile['channel_id'] or profile['token'].exists() or tiktok_linked(profile):
+        raise ValueError('Channel yang sudah login tidak bisa dihapus dari UI')
+    if profile['outputs'].exists() and any(profile['outputs'].iterdir()):
+        raise ValueError('Profile ini sudah punya hasil produksi; hapus manual jika memang perlu')
+    profiles.delete(profile['name'])
+
+
+def start_auth(profile, platform='youtube'):
+    if running_job(lambda j: j['kind'] == 'auth'):
+        raise ValueError('Login lain masih berjalan; selesaikan atau tunggu 5 menit')
+    log = OUTPUTS / 'ui-auth' / f'{profile["name"]}-{platform}.log'
+    if platform == 'tiktok':
+        if not (tiktok.env('TIKTOK_CLIENT_KEY') and tiktok.env('TIKTOK_CLIENT_SECRET')):
+            raise ValueError('Isi TikTok client key dan secret di Pengaturan dulu')
+        command = [sys.executable, '-u', 'scripts/tiktok.py', 'auth', '--profile', profile['name']]
+        return start_job('auth', command, log, profile=profile['name'], platform='tiktok')
+    if platform != 'youtube':
+        raise ValueError('Platform tidak valid')
+    if not profile['oauth_client'].exists():
+        raise ValueError(f'credentials/{profile["oauth_client"].name} tidak ada')
+    command = [sys.executable, '-u', 'scripts/youtube_auth.py', '--profile', profile['name']]
+    return start_job('auth', command, log, profile=profile['name'], platform='youtube')
+
+
+def auth_status(name, platform):
+    job = next((j for j in reversed(load_jobs()) if j['kind'] == 'auth' and j.get('profile') == name
+                and j.get('platform', 'youtube') == platform), None)
+    if not job:
+        return None
+    status, code = job_status(job)
+    text = tail(ROOT / job['log'], 40)
+    url = re.search(r'https://(?:accounts\.google\.com|www\.tiktok\.com)/\S+', text)
+    lines = [l for l in text.splitlines() if not l.startswith(('$ ', EXIT_MARK, 'Please visit'))]
+    return {'status': status, 'exit_code': code, 'url': url.group(0) if url and status == 'running' else None,
+            'log': '\n'.join(lines[-4:])}
+
+
+def profile_list():
+    return [{'name': p['name'], 'label': p['label'], 'topic': p['topic'], 'language': p['language'],
+             'form': {k: p[k] for k in ('label', 'topic', 'brief', 'language', 'elevenlabs_voice_id', 'category_id',
+                                       'language_code', 'slots', 'hour', 'minute')},
+             'auto': p['auto'], 'channel_id': p['channel_id'], 'authorized': bool(p['channel_id']) and p['token'].exists(),
+             'auth': auth_status(p['name'], 'youtube'),
+             'tiktok': {'linked': tiktok_linked(p), 'label': (p['tiktok'] or {}).get('label', ''),
+                        'auth': auth_status(p['name'], 'tiktok')}}
+            for p in profiles.all_profiles()]
 
 
 # ---------- HTTP ----------
@@ -399,8 +510,23 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return self.wfile.write(body)
         if url.path == '/api/state':
+            names = profiles.names()
+            if not names:
+                return self.send_json({'now': now().isoformat(timespec='seconds'), 'agents': AGENTS, 'profiles': [],
+                                       'profile': None, 'categories': CATEGORIES, 'batches': [], 'uploads': [],
+                                       'scheduler': None})
+            try:
+                profile = profiles.load(parse_qs(url.query).get('profile', [''])[0] or (names[0] if names else ''))
+            except (ValueError, OSError, json.JSONDecodeError) as error:
+                return self.send_json({'ok': False, 'error': str(error), 'profiles': profiles.names()}, 400)
             return self.send_json({'now': now().isoformat(timespec='seconds'), 'agents': AGENTS,
-                                   'batches': batches(), 'uploads': uploads_log(), 'scheduler': scheduler()})
+                                   'profiles': profile_list(), 'profile': profile['name'], 'categories': CATEGORIES,
+                                   'tiktok_app': bool(tiktok.env('TIKTOK_CLIENT_KEY') and tiktok.env('TIKTOK_CLIENT_SECRET')),
+                                   'batches': batches(profile), 'uploads': uploads_log(profile),
+                                   'scheduler': scheduler_info(profile)})
+        if url.path == '/api/settings':
+            return self.send_json({'ok': True, 'settings': store.describe(), 'agents': AGENTS,
+                                   'redirect': tiktok.redirect_uri()})
         if url.path == '/favicon.ico':
             self.send_response(204)
             return self.end_headers()
@@ -414,12 +540,29 @@ class Handler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get('Content-Length') or 0)
             data = json.loads(self.rfile.read(length) or b'{}')
+            if self.path == '/api/profile/create':
+                return self.send_json({'ok': True, 'profile': create_profile(data)['name']})
+            if self.path == '/api/settings':
+                save_settings(data.get('values'))
+                return self.send_json({'ok': True})
+            profile = profiles.load(str(data.get('profile', '')))
+            if self.path == '/api/profile/update':
+                profiles.update(profile['name'], **profile_fields(data, profile['name']))
+                return self.send_json({'ok': True})
+            if self.path == '/api/profile/delete':
+                delete_profile(profile)
+                return self.send_json({'ok': True})
+            if self.path == '/api/auth':
+                return self.send_json({'ok': True, 'job': start_auth(profile, data.get('platform', 'youtube'))})
             if self.path == '/api/generate':
-                job = generate(data.get('agent'), int(data.get('count', 1)))
+                job = generate(profile, data.get('agent'), int(data.get('count', 1)))
                 return self.send_json({'ok': True, 'job': job})
             if self.path == '/api/upload':
-                job = upload(str(data.get('manifest', '')), data.get('mode'))
+                job = upload(profile, str(data.get('manifest', '')), data.get('mode'))
                 return self.send_json({'ok': True, 'job': job})
+            if self.path == '/api/auto':
+                set_auto(profile, data.get('on'))
+                return self.send_json({'ok': True})
             if self.path == '/api/scheduler':
                 action = data.get('action')
                 if action not in ('start', 'stop'):
@@ -427,7 +570,7 @@ class Handler(BaseHTTPRequestHandler):
                 scheduler_action(action)
                 return self.send_json({'ok': True})
             self.send_error(404)
-        except (ValueError, TypeError, json.JSONDecodeError) as error:
+        except (ValueError, TypeError, json.JSONDecodeError, store.sqlite3.Error) as error:
             self.send_json({'ok': False, 'error': str(error)}, 400)
 
     def send_media(self, relpath):
@@ -479,162 +622,499 @@ PAGE = r'''<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Studio Berita</title>
 <style>
-:root{--bg:#f6f5f1;--panel:#fff;--ink:#1c1b19;--muted:#6b6862;--line:#e3e0d8;--accent:#2f5bd3;--ok:#1f8a4c;--warn:#b26a00;--bad:#c23b31;--chip:#efede7}
-@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#141412;--panel:#1d1c1a;--ink:#edebe6;--muted:#9a968e;--line:#2f2d29;--accent:#7f9cff;--ok:#4cc583;--warn:#f0a83c;--bad:#ff7a6e;--chip:#272623}}
-:root[data-theme="dark"]{--bg:#141412;--panel:#1d1c1a;--ink:#edebe6;--muted:#9a968e;--line:#2f2d29;--accent:#7f9cff;--ok:#4cc583;--warn:#f0a83c;--bad:#ff7a6e;--chip:#272623}
+:root{--bg:#f4f3ef;--panel:#fff;--panel2:#f9f8f5;--ink:#18181b;--muted:#6f6d67;--line:#e6e3dc;--line2:#d9d5cc;--accent:#3555d6;--accent-soft:#e8edfd;--ok:#16803c;--ok-soft:#e3f4e8;--warn:#a85b00;--warn-soft:#fbf0dc;--bad:#c0362c;--bad-soft:#fbe6e3;--chip:#efede7;--yt:#e02b22;--tt:#111;--shadow:0 1px 2px rgba(20,18,12,.05),0 4px 16px rgba(20,18,12,.05)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#121211;--panel:#1b1b19;--panel2:#20201d;--ink:#ecebe6;--muted:#9b978f;--line:#2c2b27;--line2:#3a3833;--accent:#8aa2ff;--accent-soft:#232a45;--ok:#4cc583;--ok-soft:#173023;--warn:#f0a83c;--warn-soft:#352812;--bad:#ff7a6e;--bad-soft:#3a1c19;--chip:#272623;--yt:#ff4d44;--tt:#f2f2f2;--shadow:none}}
+:root[data-theme="dark"]{--bg:#121211;--panel:#1b1b19;--panel2:#20201d;--ink:#ecebe6;--muted:#9b978f;--line:#2c2b27;--line2:#3a3833;--accent:#8aa2ff;--accent-soft:#232a45;--ok:#4cc583;--ok-soft:#173023;--warn:#f0a83c;--warn-soft:#352812;--bad:#ff7a6e;--bad-soft:#3a1c19;--chip:#272623;--yt:#ff4d44;--tt:#f2f2f2;--shadow:none}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
-main{max-width:1100px;margin:0 auto;padding:24px 16px 64px}
-h1{font-size:22px;margin:0}
-h2{font-size:15px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:32px 0 12px}
-header{display:flex;flex-wrap:wrap;gap:16px;align-items:center;justify-content:space-between}
-.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
-.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
-select,button{font:inherit;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--ink);padding:7px 12px}
-button{cursor:pointer}
-button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
-button.danger{border-color:var(--bad);color:var(--bad)}
-button:disabled{opacity:.5;cursor:not-allowed}
-.muted{color:var(--muted)}
-.small{font-size:13px}
-.chip{display:inline-block;padding:2px 9px;border-radius:999px;background:var(--chip);font-size:12px;font-weight:600}
+[hidden]{display:none!important}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:14.5px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;-webkit-font-smoothing:antialiased}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+svg{width:16px;height:16px;flex:none;vertical-align:-3px}
+.top{position:sticky;top:0;z-index:5;background:color-mix(in srgb,var(--bg) 86%,transparent);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+.top-in{max-width:1120px;margin:0 auto;padding:12px 16px;display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between}
+.brand{display:flex;gap:10px;align-items:center}
+.logo{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;color:#fff;background:linear-gradient(135deg,var(--accent),#7b4fd6)}
+.logo svg{width:18px;height:18px}
+.brand h1{font-size:16px;margin:0;line-height:1.2}
+.brand small{color:var(--muted);font-size:12px}
+.top-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+main{max-width:1120px;margin:0 auto;padding:20px 16px 72px;display:grid;gap:20px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;box-shadow:var(--shadow);min-width:0}
+.card-head{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:14px}
+.card-head h3{margin:0;font-size:15px;display:flex;gap:8px;align-items:center}
+.sec-title{display:flex;align-items:baseline;justify-content:space-between;margin:8px 2px -8px}
+.sec-title h2{font-size:13px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);margin:0}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.stack{display:grid;gap:10px}
+select,button,input,textarea{font:inherit;color:var(--ink)}
+select,input,textarea{border-radius:9px;border:1px solid var(--line2);background:var(--panel);padding:8px 11px;min-height:38px}
+select:focus,input:focus,textarea:focus,button:focus-visible{outline:2px solid color-mix(in srgb,var(--accent) 45%,transparent);outline-offset:1px}
+button,.btn{display:inline-flex;gap:6px;align-items:center;justify-content:center;min-height:36px;padding:7px 13px;border-radius:9px;border:1px solid var(--line2);background:var(--panel);cursor:pointer;font-weight:500;white-space:nowrap;text-decoration:none!important;color:var(--ink)}
+button:hover:not(:disabled),.btn:hover{background:var(--panel2);border-color:var(--muted)}
+.primary{background:var(--accent)!important;border-color:var(--accent)!important;color:#fff!important;font-weight:600}
+.primary:hover:not(:disabled){filter:brightness(1.08)}
+.danger{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 40%,var(--line2))}
+.ghost{border-color:transparent;background:transparent}
+.sm{min-height:30px;padding:4px 10px;font-size:13px;border-radius:8px}
+button:disabled{opacity:.45;cursor:not-allowed}
+.muted{color:var(--muted)}.small{font-size:13px}.xs{font-size:12px}
 .ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
-.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;background:var(--muted)}
-.dot.on{background:var(--ok)}
-.batch{margin-bottom:12px}
-.batch-head{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:baseline}
-.batch-head b{font-size:16px}
-.stages{display:flex;flex-wrap:wrap;gap:4px;margin:8px 0}
-.stage{font-size:12px;padding:2px 8px;border-radius:6px;background:var(--chip);color:var(--muted)}
-.stage.done{background:color-mix(in srgb,var(--ok) 18%,transparent);color:var(--ok)}
-.story{display:grid;grid-template-columns:180px 1fr;gap:16px;border-top:1px solid var(--line);padding-top:12px;margin-top:12px}
-.story video,.story img{width:180px;aspect-ratio:9/16;object-fit:cover;border-radius:8px;background:#000}
-.story h3{margin:0 0 6px;font-size:16px}
-.sources a{color:var(--accent);word-break:break-all}
-pre{white-space:pre-wrap;word-break:break-word;background:var(--chip);border-radius:8px;padding:10px;font-size:12px;margin:8px 0 0;max-height:200px;overflow:auto}
-#toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:10px;display:none;max-width:90vw}
-details summary{cursor:pointer;color:var(--muted);font-size:13px}
-@media (max-width:640px){.story{grid-template-columns:1fr}.story video,.story img{width:100%;max-width:320px}}
+.pill{display:inline-flex;gap:5px;align-items:center;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:600;background:var(--chip);color:var(--muted);white-space:nowrap}
+.pill.ok{background:var(--ok-soft);color:var(--ok)}.pill.warn{background:var(--warn-soft);color:var(--warn)}.pill.bad{background:var(--bad-soft);color:var(--bad)}.pill.info{background:var(--accent-soft);color:var(--accent)}
+.pill svg{width:12px;height:12px;vertical-align:0}
+.dot{width:8px;height:8px;border-radius:50%;background:currentColor;display:inline-block}
+.dot.pulse{animation:pulse 1.4s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.35}}
+.chan{display:flex;gap:8px;align-items:center;background:var(--panel);border:1px solid var(--line2);border-radius:10px;padding:0 4px 0 10px}
+.chan select{border:0;min-height:34px;padding:4px 6px;background:transparent;font-weight:600;max-width:220px}
+.chan select:focus{outline:0}
+.clock{font-size:12px;color:var(--muted);padding:0 4px}
+/* channel hero */
+.hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.35fr);gap:18px;align-items:stretch}
+.who{display:flex;gap:14px;align-items:flex-start;min-width:0}
+.avatar{width:52px;height:52px;border-radius:14px;display:grid;place-items:center;font-size:22px;font-weight:700;color:#fff;flex:none;background:linear-gradient(135deg,#f08a3c,#d6366a)}
+.who h2{margin:0;font-size:20px;line-height:1.25;word-break:break-word}
+.eyebrow{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);font-weight:600}
+.who .niche{margin:4px 0 8px;color:var(--muted);font-size:13px}
+.platforms{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.plat{border:1px solid var(--line);border-radius:12px;padding:12px 14px;background:var(--panel2);display:grid;gap:8px;align-content:start;min-width:0}
+.plat-name{display:flex;gap:8px;align-items:center;font-weight:600}
+.plat-ico{width:24px;height:24px;border-radius:7px;display:grid;place-items:center;color:#fff}
+.plat-ico svg{width:13px;height:13px}
+.yt .plat-ico{background:var(--yt)}.tt .plat-ico{background:var(--tt);color:var(--panel)}
+.plat .status{font-size:13px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;min-width:0}
+.plat .id{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:var(--muted);word-break:break-all}
+.auth-box{border-radius:10px;padding:10px;font-size:13px;display:grid;gap:8px}
+.auth-box.wait{background:var(--warn-soft);color:var(--warn)}
+.auth-box.fail{background:var(--bad-soft);color:var(--bad)}
+.auth-box pre{margin:0;background:transparent;padding:0;max-height:90px;color:inherit}
+/* form controls */
+.field{display:grid;gap:5px;font-size:12.5px;color:var(--muted);font-weight:500}
+.field select,.field input,.field textarea{width:100%;font-size:14.5px;font-weight:400;color:var(--ink)}
+.make{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px}
+.note{display:flex;gap:8px;align-items:flex-start;font-size:12.5px;color:var(--muted);margin-top:12px}
+.note svg{margin-top:2px}
+/* switch */
+.switch-row{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:10px 0;border-top:1px solid var(--line)}
+.switch-row:first-of-type{border-top:0;padding-top:0}
+.switch-row .t{font-weight:600}
+.switch-row .d{font-size:12.5px;color:var(--muted)}
+.switch{position:relative;width:44px;min-width:44px;height:26px;min-height:26px;padding:0;border-radius:999px;border:0;background:var(--line2);transition:background .15s}
+.switch::after{content:"";position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.25);transition:transform .15s}
+.switch[aria-checked="true"]{background:var(--ok)}
+.switch[aria-checked="true"]::after{transform:translateX(18px)}
+.switch:hover:not(:disabled){background:var(--muted)}.switch[aria-checked="true"]:hover:not(:disabled){background:var(--ok);filter:brightness(1.1)}
+.facts{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:12.5px;margin-top:8px;padding-top:10px;border-top:1px solid var(--line)}
+.facts dt{color:var(--muted)}.facts dd{margin:0;min-width:0;word-break:break-word}
+.alert{border-radius:10px;padding:9px 11px;font-size:12.5px;margin-top:10px}
+.alert.warn{background:var(--warn-soft);color:var(--warn)}.alert.bad{background:var(--bad-soft);color:var(--bad)}
+/* batches */
+.batch{padding:0;overflow:hidden}
+.batch-head{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;padding:14px 18px;border-bottom:1px solid var(--line);background:var(--panel2)}
+.batch-head b{font-size:14.5px}
+.batch-head .upd{margin-left:auto}
+.batch-body{padding:4px 18px}
+.batch-body>.empty{padding:14px 0}
+.batch>pre{margin:12px 18px 0}
+.story{display:grid;grid-template-columns:128px minmax(0,1fr);gap:18px;padding:16px 0;border-top:1px solid var(--line)}
+.story:first-child{border-top:0}
+.story.compact{grid-template-columns:1fr;gap:6px}
+.thumb{position:relative;width:128px;aspect-ratio:9/16;border-radius:10px;overflow:hidden;background:var(--chip);padding:0;border:0;display:block;min-height:0}
+.thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.thumb .play{position:absolute;inset:auto 8px 8px auto;width:34px;height:34px;border-radius:50%;background:rgba(0,0,0,.6);color:#fff;display:grid;place-items:center;transition:transform .15s}
+.thumb:hover .play{transform:scale(1.1)}
+.thumb .play svg{width:14px;height:14px;margin-left:2px}
+.thumb.none{display:grid;place-items:center;color:var(--muted);font-size:12px;text-align:center;padding:8px}
+.story video{width:128px;aspect-ratio:9/16;border-radius:10px;background:#000;display:block}
+.story.playing{grid-template-columns:240px minmax(0,1fr)}
+.story.playing video{width:240px}
+.story h3{margin:0 0 4px;font-size:15.5px;line-height:1.35}
+.story .meta{font-size:12.5px;color:var(--muted)}
+.pills{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;align-items:center}
+.pipe{display:flex;gap:3px;margin-top:10px;max-width:360px}
+.pipe i{flex:1;height:5px;border-radius:3px;background:var(--line)}
+.pipe i.on{background:var(--ok)}
+.pipe-label{font-size:11.5px;color:var(--muted);margin-top:4px}
+.actions{display:flex;flex-wrap:wrap;gap:10px 16px;margin-top:12px;align-items:center}
+.act{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.act-label{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);display:flex;gap:5px;align-items:center;margin-right:2px}
+.act-label .plat-ico{width:18px;height:18px;border-radius:5px}
+.act-label .plat-ico svg{width:10px;height:10px}
+.more{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:10px}
+details>summary{cursor:pointer;color:var(--muted);font-size:12.5px;list-style:none;display:inline-flex;gap:4px;align-items:center;user-select:none}
+details>summary::-webkit-details-marker{display:none}
+details>summary::before{content:"▸";font-size:10px;transition:transform .15s}
+details[open]>summary::before{transform:rotate(90deg)}
+details[open]{flex-basis:100%}
+.sources{margin:6px 0 0;padding-left:18px}
+.sources a{word-break:break-all}
+pre{white-space:pre-wrap;word-break:break-word;background:var(--panel2);border:1px solid var(--line);border-radius:9px;padding:10px;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;margin:8px 0 0;max-height:220px;overflow:auto}
+.caption pre{font-family:inherit;font-size:13px}
+.archive>summary{font-size:13px;margin:4px 2px 12px}
+.archive .card{margin-bottom:12px}
+/* uploads */
+.ulist{display:grid}
+.urow{display:grid;grid-template-columns:110px 92px minmax(0,1fr) auto;gap:10px;align-items:center;padding:10px 0;border-top:1px solid var(--line);font-size:13px}
+.urow:first-child{border-top:0;padding-top:0}
+.urow .path{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.urow details,.urow pre{grid-column:1/-1}
+.urow pre{margin:0}
+.empty{color:var(--muted);font-size:13px;text-align:center;padding:18px}
+.blank{text-align:center;padding:40px 18px}
+.blank h2{margin:10px 0 6px;font-size:18px}
+/* toast + dialog */
+#toast{position:fixed;right:16px;bottom:16px;max-width:min(420px,calc(100vw - 32px));background:var(--ink);color:var(--bg);padding:11px 15px;border-radius:11px;box-shadow:0 8px 30px rgba(0,0,0,.25);font-size:13.5px;opacity:0;transform:translateY(8px);pointer-events:none;transition:opacity .2s,transform .2s;z-index:20}
+#toast.show{opacity:1;transform:none}
+dialog{border:1px solid var(--line);border-radius:16px;background:var(--panel);color:var(--ink);padding:0;width:min(600px,calc(100vw - 32px));max-height:calc(100vh - 32px);box-shadow:0 20px 60px rgba(0,0,0,.25)}
+dialog::backdrop{background:rgba(10,10,10,.45);backdrop-filter:blur(2px)}
+.dlg-head{padding:18px 20px 0}
+.dlg-head h3{margin:0;font-size:17px}
+.dlg-head p{margin:4px 0 0;color:var(--muted);font-size:13px}
+.form{display:grid;gap:14px;padding:16px 20px}
+.form fieldset{border:0;margin:0;padding:0;display:grid;gap:10px}
+.form legend{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);padding:0;margin-bottom:8px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.three{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.set-row{display:flex;gap:6px;align-items:center}.set-row input,.set-row select{flex:1;min-width:0}
+code{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--chip);padding:1px 5px;border-radius:5px;word-break:break-all}
+.dlg-foot{display:flex;justify-content:flex-end;gap:8px;padding:14px 20px;border-top:1px solid var(--line);background:var(--panel2);position:sticky;bottom:0}
+@media (max-width:900px){.grid2,.hero{grid-template-columns:1fr}}
+@media (max-width:640px){.platforms,.make,.two{grid-template-columns:1fr}.story,.story.playing{grid-template-columns:96px minmax(0,1fr);gap:12px}.thumb,.story video{width:96px}.story.playing{grid-template-columns:1fr}.story.playing video{width:100%;max-width:320px}.urow{grid-template-columns:1fr auto}.urow .path{grid-column:1/-1}.brand small{display:none}.chan select{max-width:150px}.batch-head .upd{margin-left:0;flex-basis:100%}}
 </style>
 </head>
 <body>
+<header class="top"><div class="top-in">
+  <div class="brand"><div class="logo" data-i="film"></div><div><h1>Studio Berita</h1><small>Produksi video pendek multi-channel</small></div></div>
+  <div class="top-actions">
+    <label class="chan"><span class="muted xs">Channel</span><select id="profile" aria-label="Pilih channel"></select></label>
+    <button id="add"><span data-i="plus"></span>Channel</button>
+    <button id="settings" aria-label="Pengaturan"><span data-i="gear"></span>Pengaturan</button>
+    <span class="clock" id="clock"></span>
+  </div>
+</div></header>
 <main>
-<header>
-  <h1>Studio Berita</h1>
-  <span class="muted small" id="clock"></span>
-</header>
-
-<h2>Buat video</h2>
-<div class="panel row">
-  <label>Agent <select id="agent"></select></label>
-  <label>Jumlah <select id="count"><option value="1">1 video</option><option value="3">3 video</option></select></label>
-  <button class="primary" id="go">Buat video</button>
-  <span class="muted small">Hasil disimpan lokal; tidak ada yang diunggah otomatis.</span>
+<section class="card" id="channel"></section>
+<div class="grid2" id="controls">
+  <section class="card">
+    <div class="card-head"><h3><span data-i="spark"></span>Buat video</h3></div>
+    <div class="make">
+      <label class="field">Agent<select id="agent"></select></label>
+      <label class="field">Jumlah<select id="count"><option value="1">1 video (pratinjau)</option><option value="3">3 video (paket harian)</option></select></label>
+    </div>
+    <button class="primary" id="go" style="width:100%">Buat video</button>
+    <div class="note"><span data-i="info"></span><span>Hasil disimpan di folder channel ini. Tidak ada yang diunggah sampai kamu menekan tombol upload.</span></div>
+  </section>
+  <section class="card" id="sched"></section>
 </div>
-
-<h2>Scheduler harian</h2>
-<div class="panel" id="sched"></div>
-
-<h2>Produksi</h2>
+<div class="sec-title"><h2>Produksi</h2><span class="muted xs" id="batchCount"></span></div>
 <div id="batches"></div>
-
-<h2>Riwayat upload</h2>
-<div class="panel" id="uploads"></div>
+<div class="sec-title"><h2>Riwayat upload</h2></div>
+<section class="card" id="uploads"></section>
 </main>
-<div id="toast"></div>
+<div id="toast" role="status" aria-live="polite"></div>
+<dialog id="addDlg">
+<form id="addForm" method="dialog">
+  <div class="dlg-head"><h3 id="addTitle">Tambah channel</h3><p id="addHint"></p></div>
+  <div class="form">
+    <fieldset><legend>Identitas</legend>
+      <div class="two">
+        <label class="field">Nama profile<input name="name" required pattern="[a-z0-9][a-z0-9\-]{0,39}" placeholder="sejarah" autocomplete="off"><span class="xs">huruf kecil, angka, tanda -</span></label>
+        <label class="field">Label channel<input name="label" placeholder="@channel_sejarah"></label>
+      </div>
+    </fieldset>
+    <fieldset><legend>Niche</legend>
+      <label class="field">Topik (bahasa Inggris, masuk ke prompt agent)<input name="topic" required placeholder="surprising, verified world history facts"></label>
+      <label class="field">Brief tambahan (opsional)<textarea name="brief" rows="2" placeholder="Explain one historical event per video with dates and places."></textarea></label>
+      <div class="two">
+        <label class="field">Bahasa video<input name="language" value="Indonesian"></label>
+        <label class="field">ElevenLabs voice ID<input name="elevenlabs_voice_id" placeholder="kosong = voice default di Pengaturan"></label>
+      </div>
+    </fieldset>
+    <fieldset><legend>YouTube</legend>
+      <div class="two">
+        <label class="field">Kategori<select name="category_id" id="catSel"></select></label>
+        <label class="field">Kode bahasa<input name="language_code" value="id"></label>
+      </div>
+    </fieldset>
+    <fieldset><legend>Jadwal (WIB)</legend>
+      <label class="field">3 jam tayang<div class="three"><input type="time" name="slot0" value="12:00" required><input type="time" name="slot1" value="16:00" required><input type="time" name="slot2" value="19:00" required></div></label>
+      <label class="field">Jam produksi otomatis<input type="time" name="time" value="08:00" required><span class="xs">Mode otomatis tetap mati sampai kamu nyalakan.</span></label>
+    </fieldset>
+  </div>
+  <div class="dlg-foot"><button type="button" id="addCancel">Batal</button><button class="primary" type="submit">Simpan channel</button></div>
+</form>
+</dialog>
+<dialog id="setDlg">
+<form id="setForm" method="dialog">
+  <div class="dlg-head"><h3>Pengaturan</h3><p>Tersimpan di database app (<code>credentials/studio.db</code>) dan langsung dipakai. Kolom yang kosong memakai nilai dari <code>.env</code>.</p></div>
+  <div class="form" id="setBody"></div>
+  <div class="dlg-foot"><button type="button" id="setCancel">Batal</button><button class="primary" type="submit">Simpan</button></div>
+</form>
+</dialog>
 <script>
+const ICONS={
+  film:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M10 9.5v5l4.5-2.5z" fill="currentColor"/></svg>',
+  plus:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
+  play:'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l13-7.5z"/></svg>',
+  spark:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/></svg>',
+  clock:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+  info:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>',
+  check:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
+  x:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+  copy:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>',
+  ext:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>',
+  yt:'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13l11-6.5z"/></svg>',
+  gear:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
+  tt:'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M14 3h3a4.5 4.5 0 0 0 4 4v3a7.4 7.4 0 0 1-4-1.3V15a6 6 0 1 1-6-6v3.2a2.9 2.9 0 1 0 3 2.8z"/></svg>',
+};
 const STAGES=['naskah','narasi','treatment','scene','render','manifest','final'];
-const STATUS={running:['⏳ berjalan','warn'],done:['✅ selesai','ok'],failed:['❌ gagal','bad'],stopped:['⏹ terhenti','bad']};
+const STATUS={running:['berjalan','warn'],done:['selesai','ok'],failed:['gagal','bad'],stopped:['terhenti','bad']};
 const $=s=>document.querySelector(s);
-function el(tag,attrs={},...kids){const e=document.createElement(tag);for(const[k,v]of Object.entries(attrs)){if(k==='class')e.className=v;else if(k.startsWith('on'))e.addEventListener(k.slice(2),v);else if(v!==null&&v!==undefined&&v!==false)e.setAttribute(k,v===true?'':v)}for(const k of kids.flat()){if(k===null||k===undefined||k===false)continue;e.append(k.nodeType?k:document.createTextNode(String(k)))}return e}
-function toast(msg){const t=$('#toast');t.textContent=msg;t.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>t.style.display='none',5000)}
-async function post(url,body){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'ui'},body:JSON.stringify(body)});const j=await r.json().catch(()=>({ok:false,error:'HTTP '+r.status}));if(!j.ok)throw new Error(j.error||'Gagal');return j}
+function el(tag,attrs={},...kids){const e=document.createElement(tag);for(const[k,v]of Object.entries(attrs)){if(k==='class')e.className=v;else if(k.startsWith('on'))e.addEventListener(k.slice(2),v);else if(v!==null&&v!==undefined&&v!==false)e.setAttribute(k,v===true?'':v)}for(const k of kids.flat()){if(k===null||k===undefined||k===false||k==='')continue;e.append(k.nodeType?k:document.createTextNode(String(k)))}return e}
+// Icons are fixed markup from ICONS above, never user data.
+function ic(name){const t=document.createElement('template');t.innerHTML=ICONS[name];return t.content.firstChild}
+document.querySelectorAll('[data-i]').forEach(n=>n.prepend(ic(n.dataset.i)));
+const put=(node,...kids)=>node.replaceChildren(...kids.flat().filter(k=>k!==null&&k!==undefined&&k!==false&&k!==''));
+const pill=(text,cls='',icon)=>el('span',{class:'pill '+cls},icon?ic(icon):null,text);
+const platIco=k=>el('span',{class:'plat-ico'},ic(k));
+function toast(msg){const t=$('#toast');t.textContent=msg;t.classList.add('show');clearTimeout(toast.t);toast.t=setTimeout(()=>t.classList.remove('show'),5000)}
+let profile=(()=>{try{return localStorage.getItem('profile')||''}catch(e){return ''}})();
+const current=()=>state.profiles.find(p=>p.name===state.profile)||{label:state.profile};
+async function post(url,body){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'ui'},body:JSON.stringify({profile:state.profile,...body})});const j=await r.json().catch(()=>({ok:false,error:'HTTP '+r.status}));if(!j.ok)throw new Error(j.error||'Gagal');return j}
 const media=p=>'/media?path='+encodeURIComponent(p);
-const fmtTime=s=>s?new Date(s).toLocaleString('id-ID',{timeZone:'Asia/Jakarta',dateStyle:'short',timeStyle:'short'}):'';
+const fmtTime=s=>s?new Date(s).toLocaleString('id-ID',{timeZone:'Asia/Jakarta',dateStyle:'medium',timeStyle:'short'}):'';
 let state=null, openVideos=new Set();
+const hhmm=s=>String(s.hour).padStart(2,'0')+'.'+String(s.minute).padStart(2,'0');
 
+function authInfo(a,who){
+  if(a&&a.status==='running')return el('div',{class:'auth-box wait'},
+    el('div',{},el('span',{class:'dot pulse'}),' Menunggu login '+who+' (maks 5 menit).'),
+    a.url?el('a',{class:'btn primary sm',href:a.url,target:'_blank',rel:'noopener'},'Buka halaman login ',ic('ext')):el('span',{class:'xs'},'Menyiapkan link login…'));
+  if(a&&a.status==='failed')return el('div',{class:'auth-box fail'},el('b',{},'Login '+who+' gagal'),a.log?el('pre',{},a.log):null);
+  return null;
+}
+function renderEmpty(){
+  put($('#channel'),el('div',{class:'blank'},el('div',{class:'logo',style:'margin:0 auto;width:46px;height:46px;border-radius:13px'},ic('film')),
+    el('h2',{},'Belum ada channel'),el('p',{class:'muted'},'Tambahkan channel pertama untuk mulai memproduksi video.'),
+    el('button',{class:'primary',onclick:openAdd},ic('plus'),'Tambah channel')));
+  $('#controls').hidden=true;put($('#batches'),);put($('#uploads'),);
+}
+function renderChannel(){
+  const p=current(), t=p.tiktok||{}, s=state.scheduler, busy=[p.auth,t.auth].some(a=>a&&a.status==='running');
+  const yt=el('div',{class:'plat yt'},
+    el('div',{class:'plat-name'},platIco('yt'),'YouTube Shorts'),
+    el('div',{class:'status'},p.authorized?pill('Terhubung','ok','check'):pill('Belum login','bad','x'),
+      p.channel_id?el('span',{class:'id'},p.channel_id):null),
+    el('div',{class:'row'},el('button',{class:'sm'+(p.authorized?'':' primary'),onclick:()=>startAuth(p,'youtube'),disabled:busy},p.authorized?'Login ulang':'Login YouTube')),
+    authInfo(p.auth,'YouTube'));
+  const tt=el('div',{class:'plat tt'},
+    el('div',{class:'plat-name'},platIco('tt'),'TikTok',el('span',{class:'pill',style:'margin-left:auto'},'draft')),
+    el('div',{class:'status'},t.linked?pill(t.label||'Terhubung','ok','check'):pill('Belum terhubung','','x')),
+    el('div',{class:'row'},el('button',{class:'sm',onclick:()=>startAuth(p,'tiktok'),disabled:busy||!state.tiktok_app},t.linked?'Login ulang':'Login TikTok')),
+    state.tiktok_app?null:el('div',{class:'xs muted'},'Isi client key dan secret TikTok di ',el('a',{href:'#',onclick:e=>{e.preventDefault();openSettings()}},'Pengaturan'),' untuk mengaktifkan.'),
+    authInfo(t.auth,'TikTok'));
+  put($('#channel'),el('div',{class:'hero'},
+    el('div',{class:'who'},el('div',{class:'avatar'},(p.label||'?').replace(/^@/,'').charAt(0).toUpperCase()),
+      el('div',{style:'min-width:0'},el('div',{class:'eyebrow'},'Channel aktif'),el('h2',{},p.label),
+        el('div',{class:'niche'},p.topic+' · '+p.language),
+        el('div',{class:'row'},s.auto?pill('Otomatis · '+hhmm(s)+' WIB','ok','clock'):pill('Manual','',null),
+          el('button',{class:'ghost sm',onclick:()=>openEdit(p)},'Ubah'),
+          !p.authorized&&!t.linked&&!busy?el('button',{class:'ghost sm danger',onclick:()=>delProfile(p)},'Hapus profile'):null))),
+    el('div',{class:'platforms'},yt,tt)));
+}
+async function startAuth(p,platform){
+  const msg=platform==='tiktok'?'Mulai login TikTok untuk '+p.label+'?\n\nTombol "Buka halaman login" akan muncul di kartu TikTok. Login ke akun TikTok channel ini dan izinkan upload video. Video dikirim sebagai draft ke inbox TikTok; kamu publish sendiri dari aplikasi.':
+    'Mulai login Google untuk '+p.label+'?\n\nTombol "Buka halaman login" akan muncul di kartu YouTube. Pilih akun dan channel yang benar. Jika channel ID sudah tercatat, token hanya disimpan bila channelnya cocok.';
+  if(!confirm(msg))return;
+  try{await post('/api/auth',{platform});toast('Klik "Buka halaman login" di kartu channel');refresh()}catch(e){toast(e.message)}
+}
+async function delProfile(p){
+  if(!confirm('Hapus profile '+p.label+'? (Hanya file profile; belum ada token atau video.)'))return;
+  try{await post('/api/profile/delete',{});profile='';try{localStorage.removeItem('profile')}catch(_){}state=null;refresh()}catch(e){toast(e.message)}
+}
+function sw(on,onclick,disabled,label){return el('button',{class:'switch',role:'switch','aria-checked':String(!!on),'aria-label':label,onclick,disabled})}
 function renderScheduler(s){
-  const on=s.state==='running';
+  const on=s.state==='running', p=current();
   const last=s.last&&s.last.date?`${s.last.date} · ${s.last.status}${s.last.exit_code!==undefined?' (exit '+s.last.exit_code+')':''}`:'belum pernah';
-  const btn=on?el('button',{class:'danger',onclick:()=>schedAct('stop')},'Matikan'):el('button',{onclick:()=>schedAct('start'),disabled:s.others.length>0},'Nyalakan');
-  $('#sched').replaceChildren(
-    el('div',{class:'row'},el('span',{},el('span',{class:'dot'+(on?' on':'')}),on?'Jalan':'Mati ('+s.state+')'),
-      el('span',{class:'muted small'},`produksi tiap hari ${String(s.hour).padStart(2,'0')}.00 WIB · agent ${s.agent} · upload terjadwal otomatis`),btn),
-    el('div',{class:'small muted'},'Terakhir: '+last),
-    s.others.length?el('div',{class:'small bad'},'Scheduler lain sedang jalan ('+s.others.join(', ')+'). Matikan dulu supaya tidak ada upload ganda.'):'');
+  put($('#sched'),
+    el('div',{class:'card-head'},el('h3',{},ic('clock'),'Jadwal otomatis'),
+      s.current?pill('Sedang produksi: '+s.current,'warn'):on?pill('Aktif','ok'):pill('Mati','')),
+    el('div',{class:'switch-row'},el('div',{},el('div',{class:'t'},'Scheduler harian'),el('div',{class:'d'},'Untuk semua channel otomatis; tetap aktif setelah app restart.')),
+      sw(on,()=>schedAct(on?'stop':'start'),false,'Scheduler harian')),
+    el('div',{class:'switch-row'},el('div',{},el('div',{class:'t'},p.label+' ikut otomatis'),
+        el('div',{class:'d'},s.auto?`Produksi 3 video tiap hari ${hhmm(s)} WIB, lalu upload terjadwal.`:p.authorized?'Manual: video hanya dibuat saat kamu klik Buat video.':'Login YouTube dulu untuk mengaktifkan.')),
+      sw(s.auto,()=>setAuto(!s.auto),!s.auto&&!p.authorized,'Channel otomatis')),
+    el('dl',{class:'facts'},el('dt',{},'Agent'),el('dd',{},s.agent),
+      el('dt',{},'Channel otomatis'),el('dd',{},s.auto_profiles.join(', ')||'tidak ada'),
+      el('dt',{},'Terakhir'),el('dd',{},last)),
+    s.here?null:el('div',{class:'alert bad'},'Scheduler sudah berjalan di instance app lain pada folder ini; instance ini tidak menjalankannya.'),
+    on&&!s.auto_profiles.length?el('div',{class:'alert warn'},'Scheduler aktif, tapi belum ada channel otomatis.'):null);
+}
+async function setAuto(on){
+  const s=state.scheduler, p=current();
+  if(on){
+    let msg='Jadikan '+p.label+' otomatis? Setiap hari pukul '+hhmm(s)+' WIB scheduler membuat 3 video dan menjadwalkan upload public ke channel ini.';
+    if(s.due_now&&s.state==='running')msg+='\n\nPERHATIAN: scheduler aktif dan sudah lewat '+hhmm(s)+', jadi produksi + upload untuk channel ini langsung dimulai.';
+    if(!confirm(msg))return;
+  }
+  try{await post('/api/auto',{on});toast(p.label+(on?' otomatis':' manual'));refresh()}catch(e){toast(e.message)}
 }
 async function schedAct(action){
   const s=state.scheduler;
   if(action==='start'){
-    let msg='Nyalakan scheduler? Setiap hari pukul '+s.hour+'.00 WIB ia membuat 3 video dengan agent '+s.agent+' dan menjadwalkan upload public ke YouTube.';
-    if(s.runs_immediately)msg+='\n\nPERHATIAN: hari ini belum jalan dan sudah lewat '+s.hour+'.00, jadi produksi + upload langsung dimulai begitu dinyalakan.';
+    if(!s.auto_profiles.length&&!confirm('Belum ada channel otomatis; scheduler tidak akan membuat apa pun. Tetap nyalakan?'))return;
+    let msg='Nyalakan scheduler? Setiap hari ia membuat 3 video dengan agent '+s.agent+' dan menjadwalkan upload public untuk channel: '+(s.auto_profiles.join(', ')||'-')+'.';
+    if(s.runs_immediately.length)msg+='\n\nPERHATIAN: hari ini belum jalan dan jamnya sudah lewat untuk '+s.runs_immediately.join(', ')+', jadi produksi + upload langsung dimulai dalam 1 menit.';
     if(!confirm(msg))return;
-  }
+  }else if(s.current&&!confirm('Matikan scheduler? Produksi '+s.current+' yang sedang berjalan tetap diselesaikan.'))return;
   try{await post('/api/scheduler',{action});toast(action==='start'?'Scheduler dinyalakan':'Scheduler dimatikan');refresh()}catch(e){toast(e.message)}
 }
 
+function pipe(stages){
+  const done=new Set(stages), n=STAGES.filter(x=>done.has(x)).length, lastStage=STAGES.filter(x=>done.has(x)).pop();
+  return [el('div',{class:'pipe',title:STAGES.join(' → ')},STAGES.map(x=>el('i',{class:done.has(x)?'on':'',title:x}))),
+    el('div',{class:'pipe-label'},n?`Tahap ${n}/${STAGES.length}: ${lastStage}`:'Belum ada tahap')];
+}
 function renderStory(s,batch){
-  const done=new Set(s.stages);
-  const stages=el('div',{class:'stages'},STAGES.map(n=>el('span',{class:'stage'+(done.has(n)?' done':'')},n)));
-  if(!s.title)return el('div',{class:'story'},el('div',{class:'muted small'},s.path.split('/').pop()),el('div',{},stages));
-  const key=s.video;
-  const thumb=s.video?(openVideos.has(key)?el('video',{src:media(s.video),controls:true,preload:'metadata',poster:s.poster?media(s.poster):null}):
-      el(s.poster?'img':'div',{src:s.poster?media(s.poster):null,alt:'',class:'thumb',style:s.poster?null:'width:180px;aspect-ratio:9/16;background:var(--chip);border-radius:8px'})):
-      el('div',{class:'muted small',style:'width:180px'},'(video tidak ada di sini)');
-  const up=s.uploads['upload-state.json'], priv=s.uploads['private-test-state.json'];
-  const upInfo=[];
-  if(up)upInfo.push(el('span',{class:'chip'},up.status+(up.video_id?' ':'')),up.video_id?el('a',{href:'https://youtu.be/'+up.video_id,target:'_blank',rel:'noopener'},'youtu.be/'+up.video_id):el('span',{class:'warn small'},' status tidak pasti, cek YouTube Studio'));
-  if(priv)upInfo.push(el('span',{class:'chip'},'private test'),priv.video_id?el('a',{href:'https://youtu.be/'+priv.video_id,target:'_blank',rel:'noopener'},'youtu.be/'+priv.video_id):null);
-  const canUpload=!batch.archived&&s.video&&s.valid==='ok'&&!s.uploading;
-  const actions=el('div',{class:'row',style:'margin-top:8px'},
-    s.video?el('button',{onclick:()=>{openVideos.has(key)?openVideos.delete(key):openVideos.add(key);render()}},openVideos.has(key)?'Tutup video':'▶ Putar'):null,
-    canUpload&&!priv&&!up?el('button',{onclick:()=>doUpload(s,'private')},'Upload private'):null,
-    canUpload&&!up?el('button',{onclick:()=>doUpload(s,'schedule')},'Jadwalkan'):null,
-    canUpload&&!up?el('button',{class:'primary',onclick:()=>doUpload(s,'public')},'Upload public'):null,
-    s.uploading?el('span',{class:'warn small'},'⏳ mengunggah…'):null);
-  return el('div',{class:'story'},thumb,el('div',{},
+  if(!s.title)return el('div',{class:'story compact'},el('b',{class:'small'},s.path.split('/').pop()),...pipe(s.stages));
+  const key=s.video, playing=s.video&&openVideos.has(key), p=current(), t=p.tiktok||{};
+  const toggle=()=>{openVideos.has(key)?openVideos.delete(key):openVideos.add(key);render()};
+  const thumb=!s.video?el('div',{class:'thumb none'},'video tidak ada di sini'):
+    playing?el('video',{src:media(s.video),controls:true,autoplay:true,preload:'metadata',poster:s.poster?media(s.poster):null}):
+    el('button',{class:'thumb',onclick:toggle,'aria-label':'Putar video'},s.poster?el('img',{src:media(s.poster),alt:''}):null,el('span',{class:'play'},ic('play')));
+  const up=s.uploads['upload-state.json'], priv=s.uploads['private-test-state.json'], tt=s.uploads['tiktok-upload-state.json'];
+  const pills=[s.valid==='ok'?pill('Validasi lolos','ok','check'):pill(s.valid,'bad','x')];
+  if(s.duration)pills.push(pill(s.duration+' dtk'));
+  if(up)pills.push(up.video_id?el('a',{class:'pill info',href:'https://youtu.be/'+up.video_id,target:'_blank',rel:'noopener'},ic('yt'),'YouTube · '+up.status):pill('YouTube: status tidak pasti, cek Studio','warn'));
+  if(priv)pills.push(priv.video_id?el('a',{class:'pill',href:'https://youtu.be/'+priv.video_id,target:'_blank',rel:'noopener'},'private test'):pill('private test'));
+  if(tt)pills.push(pill('TikTok · '+({sent_to_inbox:'draft di inbox',processing:'diproses',failed:'gagal',upload_started:'status tidak pasti'}[tt.status]||tt.status),
+    tt.status==='sent_to_inbox'?'ok':tt.status==='failed'?'bad':'warn'));
+  if(s.uploading)pills.push(el('span',{class:'pill warn'},el('span',{class:'dot pulse'}),'mengunggah…'));
+  const ready=!batch.archived&&s.video&&s.valid==='ok'&&!s.uploading;
+  const canYt=ready&&p.authorized&&!up;
+  const ytBtns=[canYt&&!priv?el('button',{class:'sm',onclick:()=>doUpload(s,'private')},'Private'):null,
+    canYt?el('button',{class:'sm',onclick:()=>doUpload(s,'schedule')},'Jadwalkan'):null,
+    canYt?el('button',{class:'sm primary',onclick:()=>doUpload(s,'public')},'Public sekarang'):null].filter(Boolean);
+  const ttBtn=ready&&!tt&&t.linked?el('button',{class:'sm',onclick:()=>doUpload(s,'tiktok')},'Kirim draft'):null;
+  const actions=el('div',{class:'actions'},
+    ytBtns.length?el('div',{class:'act'},el('span',{class:'act-label'},platIco('yt'),'YouTube'),ytBtns):null,
+    ttBtn?el('div',{class:'act'},el('span',{class:'act-label'},platIco('tt'),'TikTok'),ttBtn):null,
+    playing?el('button',{class:'sm ghost',onclick:toggle},'Tutup video'):null);
+  return el('div',{class:'story'+(playing?' playing':'')},thumb,el('div',{style:'min-width:0'},
     el('h3',{},s.title),
-    el('div',{class:'small muted'},[s.duration?s.duration+' detik':null,s.publish_at?'jadwal manifest: '+fmtTime(s.publish_at):null].filter(Boolean).join(' · ')),
-    el('div',{class:'small'},s.valid==='ok'?el('span',{class:'ok'},'✓ validasi lolos'):el('span',{class:'bad'},'✗ '+s.valid)),
-    upInfo.length?el('div',{class:'row small',style:'margin-top:4px'},upInfo):null,
-    actions,
-    s.sources.length?el('details',{style:'margin-top:8px'},el('summary',{},s.sources.length+' sumber'),el('ul',{class:'sources small'},s.sources.map(u=>el('li',{},el('a',{href:u,target:'_blank',rel:'noopener'},u))))):null,
-    stages));
+    s.publish_at?el('div',{class:'meta'},'Jadwal tayang: '+fmtTime(s.publish_at)):null,
+    el('div',{class:'pills'},pills),
+    ...pipe(s.stages),
+    actions.childNodes.length?actions:null,
+    el('div',{class:'more'},
+      s.caption&&t.linked?el('details',{class:'caption'},el('summary',{},'Caption TikTok'),el('pre',{},s.caption),
+        el('button',{class:'sm',style:'margin-top:8px',onclick:()=>navigator.clipboard.writeText(s.caption).then(()=>toast('Caption disalin'),()=>toast('Gagal menyalin'))},ic('copy'),'Salin caption')):null,
+      s.sources.length?el('details',{},el('summary',{},s.sources.length+' sumber'),el('ul',{class:'sources small'},s.sources.map(u=>el('li',{},el('a',{href:u,target:'_blank',rel:'noopener'},u))))):null)));
 }
 async function doUpload(s,mode){
   const label={private:'PRIVATE (tidak terlihat publik)',schedule:'TERJADWAL, tayang public '+fmtTime(s.publish_at),public:'PUBLIC SEKARANG, langsung tayang di channel'}[mode];
-  if(!confirm('Upload "'+s.title+'" sebagai '+label+'?'))return;
+  const p=current();
+  const msg=mode==='tiktok'?'Kirim "'+s.title+'" sebagai DRAFT ke inbox TikTok '+((p.tiktok||{}).label||p.label)+'?\n\nBelum tayang: buka aplikasi TikTok, tempel caption, lalu publish. Maks 5 draft tertunda per 24 jam.':
+    'Upload "'+s.title+'" ke channel '+p.label+' ('+p.channel_id+') sebagai '+label+'?';
+  if(!confirm(msg))return;
   try{await post('/api/upload',{manifest:s.manifest,mode});toast('Upload dimulai');refresh()}catch(e){toast(e.message)}
 }
-
+const MODES={private:'private',schedule:'terjadwal',public:'public',tiktok:'TikTok draft'};
 function render(){
   if(!state)return;
-  $('#clock').textContent='WIB '+fmtTime(state.now);
+  $('#clock').textContent=fmtTime(state.now)+' WIB';
+  const cat=$('#catSel');
+  if(!cat.options.length){Object.entries(state.categories).forEach(([id,n])=>cat.append(el('option',{value:id},n+' ('+id+')')));cat.value='28'}
+  if(!state.profile){put($('#profile'),el('option',{},'—'));return renderEmpty()}
+  $('#controls').hidden=false;
+  const sel=$('#profile');
+  const opts=state.profiles.map(p=>p.name+p.label+p.auto).join();
+  if(sel.dataset.k!==opts){sel.dataset.k=opts;sel.replaceChildren(...state.profiles.map(p=>el('option',{value:p.name},p.label+(p.auto?' · otomatis':''))))}
+  sel.value=state.profile;
+  renderChannel();
   const agentSel=$('#agent');
   if(!agentSel.options.length)state.agents.forEach(a=>agentSel.append(el('option',{value:a},a)));
   const running=state.batches.some(b=>b.status==='running'&&!b.archived);
-  $('#go').disabled=running;$('#go').textContent=running?'Produksi sedang berjalan…':'Buat video';
+  $('#go').disabled=running;put($('#go'),running?'Produksi sedang berjalan…':'Buat video');
   renderScheduler(state.scheduler);
   const live=state.batches.filter(b=>!b.archived), arch=state.batches.filter(b=>b.archived);
-  const card=b=>{const[label,cls]=STATUS[b.status]||[b.status,''];return el('div',{class:'panel batch'},
-    el('div',{class:'batch-head'},el('b',{},b.name),el('span',{class:cls},label+(b.exit_code?' (exit '+b.exit_code+')':'')),
-      b.agent?el('span',{class:'chip'},b.agent):null,el('span',{class:'muted small'},'update terakhir '+fmtTime(b.updated))),
+  $('#batchCount').textContent=live.length?live.length+' batch':'';
+  const card=b=>{const[label,cls]=STATUS[b.status]||[b.status,''];return el('section',{class:'card batch'},
+    el('div',{class:'batch-head'},el('b',{},b.name),
+      el('span',{class:'pill '+cls},b.status==='running'?el('span',{class:'dot pulse'}):null,label+(b.exit_code?' (exit '+b.exit_code+')':'')),
+      b.agent?pill(b.agent):null,el('span',{class:'muted xs upd'},'diperbarui '+fmtTime(b.updated))),
     b.log?el('pre',{},b.log):null,
-    b.stories.length?b.stories.map(s=>renderStory(s,b)):el('div',{class:'muted small'},b.status==='running'?'Riset & naskah…':'Belum ada cerita'))};
-  $('#batches').replaceChildren(...(live.length?live.map(card):[el('div',{class:'panel muted'},'Belum ada produksi.')]),
-    arch.length?el('details',{},el('summary',{},'Arsip dari checkout utama ('+arch.length+')'),...arch.map(card)):'');
-  $('#uploads').replaceChildren(...(state.uploads.length?state.uploads.map(u=>{const[label,cls]=STATUS[u.status]||[u.status,''];
-    return el('div',{style:'margin-bottom:10px'},el('div',{class:'row small'},el('span',{class:cls},label),el('span',{class:'chip'},u.mode),el('span',{class:'muted'},u.manifest),el('span',{class:'muted'},fmtTime(u.started))),u.log?el('pre',{},u.log):null)}):
-    [el('div',{class:'muted small'},'Belum ada upload dari UI.')]));
+    el('div',{class:'batch-body'},b.stories.length?b.stories.map(s=>renderStory(s,b)):el('div',{class:'empty'},b.status==='running'?'Riset & naskah sedang dikerjakan agent…':'Belum ada cerita')))};
+  put($('#batches'),...(live.length?live.map(card):[el('section',{class:'card empty'},'Belum ada produksi. Klik "Buat video" untuk mulai.')]),
+    ...(arch.length?[el('details',{class:'archive'},el('summary',{},'Arsip dari checkout utama ('+arch.length+')'),...arch.map(card))]:[]));
+  put($('#uploads'),state.uploads.length?el('div',{class:'ulist'},state.uploads.map(u=>{const[label,cls]=STATUS[u.status]||[u.status,''];
+    return el('div',{class:'urow'},pill(label,cls),pill(MODES[u.mode]||u.mode,'info'),el('span',{class:'path',title:u.manifest},u.manifest.replace(/^outputs\//,'').replace(/\/manifest\.json$/,'')),
+      el('span',{class:'muted xs'},fmtTime(u.started)),
+      u.log?(u.status==='done'?el('details',{},el('summary',{},'log'),el('pre',{},u.log)):el('pre',{},u.log)):null)})):
+    el('div',{class:'empty'},'Belum ada upload dari app.'));
 }
 async function refresh(){
-  try{const r=await fetch('/api/state');state=await r.json();
+  try{const r=await fetch('/api/state?profile='+encodeURIComponent(profile));const j=await r.json();
+    if(j.ok===false){if(profile){profile='';return refresh()}$('#clock').textContent=j.error;return}
+    state=j;
     // Keep playing videos untouched: only re-render when nothing is playing.
     if(![...document.querySelectorAll('video')].some(v=>!v.paused))render();
-  }catch(e){$('#clock').textContent='server tidak terhubung'}
+  }catch(e){$('#clock').textContent='app tidak terhubung'}
 }
+let editing=null;
+function openForm(p){
+  const f=$('#addForm'), x=f.elements;editing=p?p.name:null;f.reset();x.name.readOnly=!!p;
+  $('#addTitle').textContent=p?'Ubah channel '+p.label:'Tambah channel';
+  $('#addHint').textContent=p?'Berlaku untuk produksi dan upload berikutnya. Login dan mode otomatis tidak berubah.':'Profile disimpan dulu. Login YouTube dan TikTok dilakukan dari kartu channel kapan saja.';
+  $('#catSel').value='28';
+  if(p){const d=p.form;x.name.value=p.name;
+    for(const k of ['label','topic','brief','language','elevenlabs_voice_id','category_id','language_code'])x[k].value=d[k]??'';
+    d.slots.forEach((s,i)=>x['slot'+i].value=s);x.time.value=String(d.hour).padStart(2,'0')+':'+String(d.minute).padStart(2,'0')}
+  $('#addDlg').showModal();
+}
+const openAdd=()=>openForm(null), openEdit=p=>openForm(p);
+$('#add').onclick=openAdd;
+$('#addCancel').onclick=()=>$('#addDlg').close();
+$('#addForm').onsubmit=async e=>{
+  e.preventDefault();const f=Object.fromEntries(new FormData(e.target));
+  const body={...f,slots:[f.slot0,f.slot1,f.slot2]};
+  try{
+    if(editing){await post('/api/profile/update',{...body,profile:editing});$('#addDlg').close();toast('Channel diperbarui');return refresh()}
+    const r=await post('/api/profile/create',body);$('#addDlg').close();e.target.reset();
+    profile=r.profile;try{localStorage.setItem('profile',profile)}catch(_){}state=null;await refresh();
+    toast('Channel dibuat. Login YouTube dari kartu channel saat siap.')}catch(err){toast(err.message)}};
+const SET_GROUPS=[['TikTok',['TIKTOK_CLIENT_KEY','TIKTOK_CLIENT_SECRET']],['ElevenLabs',['ELEVENLABS_API_KEY','ELEVENLABS_VOICE_ID','ELEVENLABS_MODEL_ID']],['Produksi',['AUTOMATION_AGENT']]];
+let settings=null, cleared=new Set();
+async function openSettings(){
+  try{const r=await fetch('/api/settings');settings=await r.json();if(!settings.ok)throw new Error(settings.error||'Gagal')}catch(e){return toast(e.message)}
+  cleared=new Set();
+  const by=Object.fromEntries(settings.settings.map(s=>[s.key,s]));
+  const src=s=>s.source==='app'?pill('tersimpan','ok'):s.source==='env'?pill('dari .env'):pill('kosong','warn');
+  const field=s=>{
+    // Secrets never come back from the server: an empty box keeps the saved value.
+    const input=s.key==='AUTOMATION_AGENT'?el('select',{name:s.key,'aria-label':s.label},el('option',{value:''},'ikut .env ('+(s.fallback||'codex')+')'),settings.agents.map(a=>el('option',{value:a},a))):
+      el('input',{name:s.key,type:s.secret?'password':'text',autocomplete:'off',spellcheck:'false','aria-label':s.label,
+        placeholder:s.secret?(s.hint?s.hint+' · isi untuk mengganti':'belum diisi'):(s.fallback?'.env: '+s.fallback:'')});
+    if(!s.secret)input.value=s.value||'';
+    const clear=s.secret&&s.source==='app'?el('button',{type:'button',class:'sm ghost danger',onclick:e=>{cleared.add(s.key);input.value='';input.placeholder='dihapus saat disimpan';e.currentTarget.remove()}},'Hapus'):null;
+    return el('div',{class:'field'},el('span',{class:'row'},s.label,src(s)),el('div',{class:'set-row'},input,clear));
+  };
+  put($('#setBody'),SET_GROUPS.map(([g,keys])=>el('fieldset',{},el('legend',{},g),keys.map(k=>field(by[k])),
+    g==='TikTok'?el('div',{class:'xs muted'},'Redirect URI di app TikTok: ',el('code',{},settings.redirect)):null)));
+  $('#setDlg').showModal();
+}
+$('#settings').onclick=openSettings;
+$('#setCancel').onclick=()=>$('#setDlg').close();
+$('#setForm').onsubmit=async e=>{
+  e.preventDefault();const values={};
+  for(const s of settings.settings){const v=e.target.elements[s.key].value.trim();
+    if(!s.secret)values[s.key]=v;else if(v)values[s.key]=v;else if(cleared.has(s.key))values[s.key]=null}
+  try{await post('/api/settings',{values});$('#setDlg').close();toast('Pengaturan disimpan');refresh()}catch(err){toast(err.message)}};
+$('#profile').onchange=e=>{profile=e.target.value;try{localStorage.setItem('profile',profile)}catch(_){}openVideos.clear();state=null;refresh()};
 $('#go').onclick=async()=>{const agent=$('#agent').value,count=+$('#count').value;
-  if(!confirm('Buat '+count+' video dengan '+agent+'? Memakai kuota agent dan kredit ElevenLabs.'))return;
+  if(!confirm('Buat '+count+' video untuk '+current().label+' dengan '+agent+'? Memakai kuota agent dan kredit ElevenLabs.'))return;
   try{await post('/api/generate',{agent,count});toast('Produksi dimulai');refresh()}catch(e){toast(e.message)}};
 refresh();setInterval(refresh,4000);
 </script>
@@ -643,11 +1123,29 @@ refresh();setInterval(refresh,4000);
 '''
 
 
+def start_scheduler():
+    """Run the daily loop in this process, unless another app on this folder already does."""
+    global _scheduler_lock
+    OUTPUTS.mkdir(parents=True, exist_ok=True)
+    _scheduler_lock = (OUTPUTS / 'scheduler.lock').open('w')
+    try:
+        fcntl.flock(_scheduler_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print('Scheduler already runs in another app instance; not starting it here', flush=True)
+        return False
+    threading.Thread(target=daily.loop, kwargs={'enabled': scheduler_enabled, 'log_path': OUTPUTS / 'scheduler.log'},
+                     daemon=True).start()
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=8765)
+    parser.add_argument('--host', default='127.0.0.1', help='Bind address; the container uses 0.0.0.0 behind a 127.0.0.1 port')
     args = parser.parse_args()
-    server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
+    global SCHEDULER_HERE
+    SCHEDULER_HERE = start_scheduler()
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f'Studio Berita: http://127.0.0.1:{args.port}', flush=True)
     try:
         server.serve_forever()
