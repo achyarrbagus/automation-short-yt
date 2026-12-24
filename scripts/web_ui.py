@@ -30,6 +30,10 @@ AGENTS = ('claude', 'codex', 'opencode')
 EXIT_MARK = 'UI_EXIT'
 REQUEST_FILE = 'request.txt'  # user's idea or script for one batch
 REQUEST_MAX = 8000
+# claude takes aliases (latest of a family) or full model IDs; codex and opencode list theirs.
+CLAUDE_MODELS = ['fable', 'opus', 'sonnet', 'haiku', 'claude-fable-5-1', 'claude-opus-5-5', 'claude-sonnet-5-5',
+                 'claude-haiku-4-5-20251001']
+MODELS_TTL = 600
 sys.path.insert(0, str(ROOT / 'scripts'))
 from validate_video import validate  # noqa: E402
 import profiles  # noqa: E402
@@ -252,6 +256,7 @@ def batches(profile):
             'path': r, 'name': d.name if d.name.startswith('batch-') else r,
             'archived': r.startswith('outputs/archive-'),
             'agent': (job or {}).get('agent') or agent_from_log(log),
+            'model': (job or {}).get('model') or model_from_log(log),
             'started': (job or {}).get('started'),
             'updated': dt.datetime.fromtimestamp(last, ZONE).isoformat(timespec='seconds'),
             'status': status, 'exit_code': code,
@@ -263,9 +268,12 @@ def batches(profile):
 
 
 def own_files(d):
-    """Files of one batch; a day folder must not count its batch-* subfolders."""
+    """Files of one batch; a day folder must not count its batch-* subfolders.
+
+    Hidden files are skipped: Finder writes .DS_Store when a folder is opened, which made a dead batch look running."""
     for p in d.rglob('*'):
-        if p.is_file() and not any(part.startswith('batch-') for part in p.relative_to(d).parts[:-1]):
+        parts = p.relative_to(d).parts
+        if p.is_file() and not parts[-1].startswith('.') and not any(part.startswith('batch-') for part in parts[:-1]):
             yield p
 
 
@@ -277,6 +285,16 @@ def agent_from_log(log):
     return first.split(':', 1)[1].strip() if first.startswith('Agent:') else None
 
 
+def model_from_log(log):
+    try:
+        with log.open(encoding='utf-8') as f:
+            lines = [f.readline() for _ in range(3)]
+    except OSError:
+        return None
+    found = [line.split(':', 1)[1].strip() for line in lines if line.startswith('Model:')]
+    return found[0] if found and found[0] != 'default' else None
+
+
 def uploads_log(profile):
     out = []
     for job in reversed(load_jobs()):
@@ -286,6 +304,55 @@ def uploads_log(profile):
         out.append({'manifest': job['manifest'], 'mode': job['mode'], 'status': status, 'exit_code': code,
                     'started': job['started'], 'log': tail(ROOT / job['log'], 6)})
     return out[:10]
+
+
+# ---------- models ----------
+
+_models = {}  # agent -> (time, list)
+_models_lock = threading.Lock()
+
+
+def list_models(agent):
+    """Models offered for one agent; an empty list means only its default."""
+    if agent == 'claude':
+        return CLAUDE_MODELS
+    command = {'codex': ['codex', 'debug', 'models'], 'opencode': ['opencode', 'models']}[agent]
+    with _models_lock:
+        cached = _models.get(agent)
+        if cached and time.time() - cached[0] < MODELS_TTL:
+            return cached[1]
+        try:
+            out = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=90,
+                                 stdin=subprocess.DEVNULL, env=store.environ()).stdout
+            if agent == 'codex':
+                catalog = json.loads(out[out.index('{'):])['models']
+                found = [m['slug'] for m in sorted(catalog, key=lambda m: m.get('priority', 99))
+                         if m.get('visibility') == 'list']
+            else:
+                found = [line.strip() for line in out.splitlines() if '/' in line and store.MODEL.match(line.strip())]
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+            found = []
+        # A failed listing is retried sooner than a good one.
+        _models[agent] = (time.time() if found else time.time() - MODELS_TTL + 60, found)
+        return found
+
+
+def models_for(choice):
+    """choice: a built-in agent or 'provider:<name>'."""
+    if choice.startswith('provider:'):
+        return store.provider(choice.split(':', 1)[1])['models']
+    if choice not in AGENTS:
+        raise ValueError('Agent tidak valid')
+    return list_models(choice)
+
+
+def provider_list():
+    return [{'name': p['name'], 'label': p['label'], 'type': p['type'], 'models': p['models']}
+            for p in store.describe_providers()]
+
+
+def save_provider(data):
+    store.save_provider(str(data.get('name', '')).strip(), data)
 
 
 # ---------- scheduler ----------
@@ -319,25 +386,35 @@ def scheduler_action(action):
 
 # ---------- actions ----------
 
-def generate(profile, agent, count, request=''):
-    if agent not in AGENTS or count not in (1, 3):
+def generate(profile, agent, count, request='', model=''):
+    agent, model = str(agent or ''), str(model or '').strip()
+    provider = agent.split(':', 1)[1] if agent.startswith('provider:') else None
+    if not (provider or agent in AGENTS) or count not in (1, 3):
         raise ValueError('Agent atau jumlah tidak valid')
+    if provider:
+        custom = store.provider(provider)
+        model = model or custom['models'][0]
+        if model not in custom['models']:
+            raise ValueError('Model tidak terdaftar di provider ini')
+    elif model and not store.MODEL.match(model):
+        raise ValueError('Nama model tidak valid')
     request = str(request or '').strip()
     if len(request) > REQUEST_MAX:
         raise ValueError(f'Prompt terlalu panjang (maks {REQUEST_MAX} karakter)')
     if running_job(lambda j: j['kind'] == 'generate'):
         raise ValueError('Masih ada produksi yang berjalan; tunggu selesai dulu')
     stamp = now()
-    batch = f'ui-{agent}-{stamp:%H%M%S}'
+    batch = f'ui-{provider or agent}-{stamp:%H%M%S}'
     batch_dir = profile['outputs'] / stamp.date().isoformat() / f'batch-{batch}'
     command = [sys.executable, '-u', 'scripts/run_daily.py', '--date', stamp.date().isoformat(), '--profile', profile['name'],
-               '--batch', batch, '--agent', agent] + (['--single'] if count == 1 else [])
+               '--batch', batch] + (['--provider', provider] if provider else ['--agent', agent])
+    command += (['--model', model] if model else []) + (['--single'] if count == 1 else [])
     if request:
         # A file keeps the text out of the process list and records it next to the result.
         batch_dir.mkdir(parents=True, exist_ok=True)
         (batch_dir / REQUEST_FILE).write_text(request + '\n', encoding='utf-8')
         command += ['--request-file', rel(batch_dir / REQUEST_FILE)]
-    return start_job('generate', command, batch_dir / 'ui-run.log', agent=agent, count=count,
+    return start_job('generate', command, batch_dir / 'ui-run.log', agent=provider or agent, model=model, count=count,
                      batch_dir=rel(batch_dir), profile=profile['name'])
 
 
@@ -532,13 +609,19 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, OSError, json.JSONDecodeError) as error:
                 return self.send_json({'ok': False, 'error': str(error), 'profiles': profiles.names()}, 400)
             return self.send_json({'now': now().isoformat(timespec='seconds'), 'agents': AGENTS,
-                                   'profiles': profile_list(), 'profile': profile['name'], 'categories': CATEGORIES,
+                                   'providers': provider_list(), 'profiles': profile_list(), 'profile': profile['name'], 'categories': CATEGORIES,
                                    'tiktok_app': bool(tiktok.env('TIKTOK_CLIENT_KEY') and tiktok.env('TIKTOK_CLIENT_SECRET')),
                                    'batches': batches(profile), 'uploads': uploads_log(profile),
                                    'scheduler': scheduler_info(profile)})
         if url.path == '/api/settings':
             return self.send_json({'ok': True, 'settings': store.describe(), 'agents': AGENTS,
+                                   'providers': store.describe_providers(), 'provider_types': store.PROVIDER_TYPES,
                                    'redirect': tiktok.redirect_uri()})
+        if url.path == '/api/models':
+            try:
+                return self.send_json({'ok': True, 'models': models_for(parse_qs(url.query).get('agent', [''])[0])})
+            except ValueError as error:
+                return self.send_json({'ok': False, 'error': str(error)}, 400)
         if url.path == '/favicon.ico':
             self.send_response(204)
             return self.end_headers()
@@ -557,6 +640,12 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/api/settings':
                 save_settings(data.get('values'))
                 return self.send_json({'ok': True})
+            if self.path == '/api/provider/save':
+                save_provider(data)
+                return self.send_json({'ok': True})
+            if self.path == '/api/provider/delete':
+                store.delete_provider(str(data.get('name', '')))
+                return self.send_json({'ok': True})
             profile = profiles.load(str(data.get('profile', '')))
             if self.path == '/api/profile/update':
                 profiles.update(profile['name'], **profile_fields(data, profile['name']))
@@ -567,7 +656,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/api/auth':
                 return self.send_json({'ok': True, 'job': start_auth(profile, data.get('platform', 'youtube'))})
             if self.path == '/api/generate':
-                job = generate(profile, data.get('agent'), int(data.get('count', 1)), data.get('request', ''))
+                job = generate(profile, data.get('agent'), int(data.get('count', 1)), data.get('request', ''),
+                               data.get('model', ''))
                 return self.send_json({'ok': True, 'job': job})
             if self.path == '/api/upload':
                 job = upload(profile, str(data.get('manifest', '')), data.get('mode'))
@@ -705,7 +795,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
 /* form controls */
 .field{display:grid;gap:5px;font-size:12.5px;color:var(--muted);font-weight:500}
 .field select,.field input,.field textarea{width:100%;font-size:14.5px;font-weight:400;color:var(--ink)}
-.make{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px}
+.make{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px}.make .wide{grid-column:1/-1}
 .req{margin-bottom:12px}
 .req textarea{resize:vertical}
 .batch-req{margin:10px 18px 0;font-size:12.5px;color:var(--muted);white-space:pre-wrap;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
@@ -793,6 +883,9 @@ dialog::backdrop{background:rgba(10,10,10,.45);backdrop-filter:blur(2px)}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .three{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
 .set-row{display:flex;gap:6px;align-items:center}.set-row input,.set-row select{flex:1;min-width:0}
+.prov{display:flex;gap:10px;align-items:center;justify-content:space-between;padding:10px 12px;border:1px solid var(--line);border-radius:11px}
+.prov>div:first-child{min-width:0}.prov .xs{overflow-wrap:anywhere}
+.prov-form{display:grid;gap:10px;padding:12px;border:1px dashed var(--line2);border-radius:11px}
 code{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--chip);padding:1px 5px;border-radius:5px;word-break:break-all}
 .dlg-foot{display:flex;justify-content:flex-end;gap:8px;padding:14px 20px;border-top:1px solid var(--line);background:var(--panel2);position:sticky;bottom:0}
 @media (max-width:900px){.grid2,.hero{grid-template-columns:1fr}}
@@ -817,6 +910,7 @@ code{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--chip
     <div class="make">
       <label class="field">Agent<select id="agent"></select></label>
       <label class="field">Jumlah<select id="count"><option value="1">1 video (pratinjau)</option><option value="3">3 video (paket harian)</option></select></label>
+      <label class="field wide">Model<select id="model"></select></label>
     </div>
     <label class="field req">Prompt / naskah (opsional)<textarea id="request" rows="4" maxlength="8000" placeholder="Kosong = agent memilih berita sesuai niche channel. Isi ide, topik, poin-poin, atau naskah narasi lengkap."></textarea><span class="xs">Fakta tetap dicek ke sumber; klaim yang tidak terverifikasi diperbaiki atau dibuang.</span></label>
     <button class="primary" id="go" style="width:100%">Buat video</button>
@@ -1050,8 +1144,16 @@ function render(){
   if(sel.dataset.k!==opts){sel.dataset.k=opts;sel.replaceChildren(...state.profiles.map(p=>el('option',{value:p.name},p.label+(p.auto?' · otomatis':''))))}
   sel.value=state.profile;
   renderChannel();
-  const agentSel=$('#agent');
-  if(!agentSel.options.length)state.agents.forEach(a=>agentSel.append(el('option',{value:a},a)));
+  const agentSel=$('#agent'),provs=state.providers||[];
+  const ak=state.agents.join()+'|'+provs.map(p=>p.name+p.label+p.type+p.models.join('/')).join();
+  if(agentSel.dataset.k!==ak){
+    const prev=agentSel.value;agentSel.dataset.k=ak;
+    put(agentSel,state.agents.map(a=>el('option',{value:a},a)),provs.length?el('optgroup',{label:'Provider custom'},
+      provs.map(p=>el('option',{value:'provider:'+p.name},p.label+' · '+(p.type==='openai'?'OpenAI':'Claude API')))):null);
+    if([...agentSel.options].some(o=>o.value===prev))agentSel.value=prev;
+    Object.keys(models).filter(k=>k.startsWith('provider:')).forEach(k=>delete models[k]);
+    $('#model').dataset.for='';loadModels();
+  }
   const running=state.batches.some(b=>b.status==='running'&&!b.archived);
   $('#go').disabled=running;put($('#go'),running?'Produksi sedang berjalan…':'Buat video');
   renderScheduler(state.scheduler);
@@ -1060,7 +1162,7 @@ function render(){
   const card=b=>{const[label,cls]=STATUS[b.status]||[b.status,''];return el('section',{class:'card batch'},
     el('div',{class:'batch-head'},el('b',{},b.name),
       el('span',{class:'pill '+cls},b.status==='running'?el('span',{class:'dot pulse'}):null,label+(b.exit_code?' (exit '+b.exit_code+')':'')),
-      b.agent?pill(b.agent):null,el('span',{class:'muted xs upd'},'diperbarui '+fmtTime(b.updated))),
+      b.agent?pill(b.agent+(b.model?' · '+b.model:'')):null,el('span',{class:'muted xs upd'},'diperbarui '+fmtTime(b.updated))),
     b.request?el('div',{class:'batch-req',title:b.request},'Prompt: '+b.request):null,
     b.log?el('pre',{},b.log):null,
     el('div',{class:'batch-body'},b.stories.length?b.stories.map(s=>renderStory(s,b)):el('div',{class:'empty'},b.status==='running'?'Riset & naskah sedang dikerjakan agent…':'Belum ada cerita')))};
@@ -1119,8 +1221,40 @@ async function openSettings(){
     return el('div',{class:'field'},el('span',{class:'row'},s.label,src(s)),el('div',{class:'set-row'},input,clear));
   };
   put($('#setBody'),SET_GROUPS.map(([g,keys])=>el('fieldset',{},el('legend',{},g),keys.map(k=>field(by[k])),
-    g==='TikTok'?el('div',{class:'xs muted'},'Redirect URI di app TikTok: ',el('code',{},settings.redirect)):null)));
+    g==='TikTok'?el('div',{class:'xs muted'},'Redirect URI di app TikTok: ',el('code',{},settings.redirect)):null)),
+    el('fieldset',{id:'provBox'}));
+  renderProviders();
   $('#setDlg').showModal();
+}
+const URL_HINT={openai:'https://api.example.com/v1',anthropic:'https://api.example.com (tanpa /v1)'};
+function renderProviders(){
+  // Provider buttons save on their own; they never submit the settings form.
+  const types=settings.provider_types;
+  const inp=(label,attrs)=>el('input',{autocomplete:'off',spellcheck:'false','aria-label':label,...attrs});
+  const f={name:inp('Nama provider',{placeholder:'contoh: openrouter'}),label:inp('Label',{placeholder:'nama tampilan (opsional)'}),
+    type:el('select',{'aria-label':'Format API'},Object.entries(types).map(([k,v])=>el('option',{value:k},v))),
+    base_url:inp('Base URL',{placeholder:URL_HINT.openai}),api_key:inp('API key',{type:'password',autocomplete:'new-password',placeholder:'API key'}),
+    models:inp('Model',{placeholder:'model-a, model-b'})};
+  f.type.onchange=()=>f.base_url.placeholder=URL_HINT[f.type.value];
+  const lbl=(t,i)=>el('label',{class:'field'},t,i);
+  const edit=p=>{f.name.value=p.name;f.name.readOnly=true;f.label.value=p.label;f.type.value=p.type;f.type.onchange();f.base_url.value=p.base_url;
+    f.api_key.value='';f.api_key.placeholder=(p.key_hint||'tanpa key')+' · isi untuk mengganti';f.models.value=p.models.join(', ');f.name.focus()};
+  const reload=async msg=>{const r=await fetch('/api/settings');settings=await r.json();renderProviders();toast(msg);refresh()};
+  const save=async()=>{try{await post('/api/provider/save',{name:f.name.value.trim(),label:f.label.value.trim(),type:f.type.value,
+    base_url:f.base_url.value.trim(),api_key:f.api_key.value.trim(),models:f.models.value});await reload('Provider disimpan')}catch(e){toast(e.message)}};
+  const del=async p=>{if(!confirm('Hapus provider '+p.label+'? API key-nya ikut terhapus.'))return;
+    try{await post('/api/provider/delete',{name:p.name});await reload('Provider dihapus')}catch(e){toast(e.message)}};
+  put($('#provBox'),el('legend',{},'Provider custom'),
+    el('div',{class:'xs muted'},'Format Claude API dijalankan lewat Claude Code, format OpenAI lewat opencode. Pilih provider di kolom Agent saat membuat video.'),
+    settings.providers.map(p=>el('div',{class:'prov'},
+      el('div',{},el('b',{},p.label),' ',pill(types[p.type]||p.type),el('div',{class:'xs muted'},p.base_url+' · '+p.models.join(', ')+(p.key_hint?' · key '+p.key_hint:' · tanpa key'))),
+      el('div',{class:'set-row'},el('button',{type:'button',class:'sm',onclick:()=>edit(p)},'Ubah'),
+        el('button',{type:'button',class:'sm ghost danger',onclick:()=>del(p)},'Hapus')))),
+    el('div',{class:'prov-form'},el('div',{class:'two'},lbl('Nama',f.name),lbl('Label',f.label)),
+      el('div',{class:'two'},lbl('Format API',f.type),lbl('API key',f.api_key)),lbl('Base URL',f.base_url),
+      lbl('Model (pisahkan dengan koma; yang pertama jadi default)',f.models),
+      el('div',{class:'set-row'},el('button',{type:'button',class:'sm primary',onclick:save},'Simpan provider'),
+        el('button',{type:'button',class:'sm ghost',onclick:renderProviders},'Kosongkan'))));
 }
 $('#settings').onclick=openSettings;
 $('#setCancel').onclick=()=>$('#setDlg').close();
@@ -1130,9 +1264,27 @@ $('#setForm').onsubmit=async e=>{
     if(!s.secret)values[s.key]=v;else if(v)values[s.key]=v;else if(cleared.has(s.key))values[s.key]=null}
   try{await post('/api/settings',{values});$('#setDlg').close();toast('Pengaturan disimpan');refresh()}catch(err){toast(err.message)}};
 $('#profile').onchange=e=>{profile=e.target.value;try{localStorage.setItem('profile',profile)}catch(_){}openVideos.clear();state=null;refresh()};
-$('#go').onclick=async()=>{const agent=$('#agent').value,count=+$('#count').value,request=$('#request').value.trim();
-  if(!confirm('Buat '+count+' video untuk '+current().label+' dengan '+agent+(request?' dari prompt kamu':'')+'? Memakai kuota agent dan kredit ElevenLabs.'))return;
-  try{await post('/api/generate',{agent,count,request});$('#request').value='';toast('Produksi dimulai');refresh()}catch(e){toast(e.message)}};
+const models={};  // agent -> model list, fetched once per page
+const lastModel=a=>{try{return localStorage.getItem('model:'+a)||''}catch(e){return ''}};
+async function loadModels(){
+  const agent=$('#agent').value,sel=$('#model');
+  if(!agent||sel.dataset.for===agent)return;
+  sel.dataset.for=agent;sel.disabled=true;put(sel,el('option',{value:''},'Memuat daftar model…'));
+  let list=models[agent];
+  if(!list){try{const r=await fetch('/api/models?agent='+encodeURIComponent(agent));const j=await r.json();
+    if(!j.ok)throw new Error(j.error||'Gagal memuat model');list=j.models;if(list.length)models[agent]=list}catch(e){list=[];toast(e.message)}}
+  if($('#agent').value!==agent)return;
+  // A custom provider has no default of its own, so its first model is preselected.
+  put(sel,agent.startsWith('provider:')?null:el('option',{value:''},'Default '+agent),list.map(m=>el('option',{value:m},m)));
+  if(list.includes(lastModel(agent)))sel.value=lastModel(agent);
+  sel.disabled=false;
+}
+$('#agent').onchange=loadModels;
+$('#model').onchange=e=>{try{localStorage.setItem('model:'+$('#agent').value,e.target.value)}catch(_){}};
+$('#go').onclick=async()=>{const agent=$('#agent').value,model=$('#model').value,count=+$('#count').value,request=$('#request').value.trim();
+  const who=$('#agent').selectedOptions[0]?.textContent||agent;
+  if(!confirm('Buat '+count+' video untuk '+current().label+' dengan '+who+(model?' ('+model+')':'')+(request?' dari prompt kamu':'')+'? Memakai kuota agent dan kredit ElevenLabs.'))return;
+  try{await post('/api/generate',{agent,model,count,request});$('#request').value='';toast('Produksi dimulai');refresh()}catch(e){toast(e.message)}};
 refresh();setInterval(refresh,4000);
 </script>
 </body>

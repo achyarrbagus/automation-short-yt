@@ -4,6 +4,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -22,6 +23,24 @@ AGENTS = {
                '--disallowedTools', 'Task', '--add-dir', '/opt/lemo-opuscar', '--'],
     'opencode': ['opencode', 'run', '--auto', '--archived', '--standalone'],
 }
+PROVIDER_AGENTS = {'anthropic': 'claude', 'openai': 'opencode'}  # agent CLI per custom provider API format
+
+
+def provider_env(name, custom, model):
+    """Environment that points the agent at a custom provider; the key travels only in the environment."""
+    key = custom['api_key'] or 'none'
+    if custom['type'] == 'anthropic':
+        base = re.sub(r'/v1$', '', custom['base_url'])
+        # Anthropic itself wants x-api-key; gateways speaking its format usually want a bearer token.
+        auth = 'ANTHROPIC_API_KEY' if re.match(r'^https://api\.anthropic\.com', base) else 'ANTHROPIC_AUTH_TOKEN'
+        return {'ANTHROPIC_BASE_URL': base, auth: key, 'ANTHROPIC_DEFAULT_OPUS_MODEL': model,
+                'ANTHROPIC_DEFAULT_SONNET_MODEL': model, 'ANTHROPIC_DEFAULT_HAIKU_MODEL': model,
+                'CLAUDE_CODE_SUBAGENT_MODEL': model, 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC': '1'}
+    config = {'provider': {f'custom-{name}': {
+        'npm': '@ai-sdk/openai-compatible', 'name': custom['label'],
+        'options': {'baseURL': custom['base_url'], 'apiKey': '{env:CUSTOM_PROVIDER_API_KEY}'},
+        'models': {m: {'name': m} for m in custom['models']}}}}
+    return {'OPENCODE_CONFIG_CONTENT': json.dumps(config), 'CUSTOM_PROVIDER_API_KEY': key}
 
 
 def main():
@@ -34,6 +53,8 @@ def main():
     parser.add_argument('--single', action='store_true', help='Generate one local preview')
     parser.add_argument('--agent', choices=sorted(AGENTS), default=store.setting('AUTOMATION_AGENT', 'codex'),
                         help='Production agent (default: AUTOMATION_AGENT setting or codex)')
+    parser.add_argument('--model', help='Model for the agent (default: the agent\'s own default)')
+    parser.add_argument('--provider', help='Custom provider saved in the app; selects the agent for its API format')
     parser.add_argument('--request-file', type=Path,
                         help='Text file with the user\'s idea or narration script for this batch')
     args = parser.parse_args()
@@ -41,6 +62,18 @@ def main():
         parser.error(f'Unknown agent {args.agent!r}; choose from {", ".join(sorted(AGENTS))}')
     if args.single and (args.upload or args.public_now or not args.batch):
         parser.error('--single requires a separate --batch and local output')
+    custom = None
+    if args.provider:
+        try:
+            custom = store.provider(args.provider)
+        except ValueError as error:
+            parser.error(str(error))
+        args.agent = PROVIDER_AGENTS[custom['type']]
+        args.model = args.model or custom['models'][0]
+        if args.model not in custom['models']:
+            parser.error(f'Model {args.model!r} is not listed for provider {args.provider}')
+    if args.model and not store.MODEL.match(args.model):
+        parser.error('Invalid model name')
     request = args.request_file.read_text(encoding='utf-8').strip() if args.request_file else ''
     if args.request_file and not request:
         parser.error('--request-file is empty')
@@ -82,12 +115,22 @@ USER CONTENT REQUEST from the channel owner; it decides the topic and script:
 If it is a complete narration script, use it as the narration, editing only for factual accuracy, the target length and the opening hook. If it is an idea, topic or outline, research it and write the script from it.{derive} It replaces the default topic choice and the rule against repeating earlier stories, but not the verification, sourcing, safety and output rules above: correct or drop claims that cannot be verified with credible sources and note each change in the story's script folder.'''
     log = out / 'production.log'
     with log.open('w', encoding='utf-8') as f:
-        f.write(f'Agent: {args.agent}\nProfile: {profile["name"]}\n')
+        env = store.environ()  # settings saved in the app win over .env
+        model = args.model or (env.get('OPENCODE_MODEL', '') if args.agent == 'opencode' else '')
+        f.write(f'Agent: {args.agent}\nModel: {model or "default"}\n'
+                + (f'Provider: {args.provider}\n' if custom else '') + f'Profile: {profile["name"]}\n')
         f.flush()
         command = list(AGENTS[args.agent])
-        if args.agent == 'opencode' and os.environ.get('OPENCODE_MODEL'):
-            command += ['--model', os.environ['OPENCODE_MODEL']]
-        env = store.environ()  # settings saved in the app win over .env
+        if custom:
+            # Drop the agent's usual credentials so they are never sent to the custom endpoint.
+            for key in ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'OPENCODE_CONFIG_CONTENT'):
+                env.pop(key, None)
+            env.update(provider_env(args.provider, custom, model))
+            if custom['type'] == 'openai':
+                model = f'custom-{args.provider}/{model}'
+        if model:
+            # claude takes the prompt after "--", so its flags go before it.
+            command = command[:-1] + ['--model', model, '--'] if args.agent == 'claude' else command + ['--model', model]
         if profile['elevenlabs_voice_id']:
             env['ELEVENLABS_VOICE_ID'] = profile['elevenlabs_voice_id']
         result = subprocess.run(command + [prompt], cwd='/workspace', stdin=subprocess.DEVNULL,

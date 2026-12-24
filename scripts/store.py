@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""App database (SQLite, credentials/studio.db): channel profiles and app settings.
+"""App database (SQLite, credentials/studio.db): channel profiles, app settings and custom model providers.
 
 Settings saved from the UI win over the environment and .env, which stay as a fallback.
 The file holds secrets, so it lives in credentials/ (outside Git and the Docker image).
@@ -24,6 +24,9 @@ SETTINGS = {
     'ELEVENLABS_MODEL_ID': ('ElevenLabs model ID', False),
     'AUTOMATION_AGENT': ('Agent default', False),
 }
+# Custom model providers by API format; each runs through the agent CLI that speaks that format.
+PROVIDER_TYPES = {'openai': 'OpenAI-compatible', 'anthropic': 'Claude API (Anthropic)'}
+MODEL = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$')
 
 
 _ready = False
@@ -44,6 +47,7 @@ def connect(write=False):
             con.execute('CREATE TABLE IF NOT EXISTS profiles (name TEXT PRIMARY KEY, data TEXT NOT NULL)')
             con.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
             con.execute('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+            con.execute('CREATE TABLE IF NOT EXISTS providers (name TEXT PRIMARY KEY, data TEXT NOT NULL)')
             import_legacy(con)
             con.execute('COMMIT')
             _ready = True
@@ -122,3 +126,53 @@ def describe():
                     'fallback': None if secret else fallback,
                     'hint': '••••' + value[-4:] if secret and len(value) >= 8 else '••••' if secret and value else ''})
     return out
+
+
+def providers():
+    """Custom providers by name, including their API keys; server side only."""
+    with connect() as con:
+        return {name: json.loads(data) for name, data in con.execute('SELECT name, data FROM providers ORDER BY name')}
+
+
+def provider(name):
+    found = providers().get(name)
+    if not found:
+        raise ValueError(f'Provider {name!r} tidak ditemukan')
+    return found
+
+
+def save_provider(name, data):
+    """Create or replace one provider; an empty api_key keeps the saved key."""
+    if not NAME.match(name or ''):
+        raise ValueError('Nama provider: huruf kecil, angka dan tanda hubung')
+    kind = data.get('type')
+    if kind not in PROVIDER_TYPES:
+        raise ValueError('Format provider tidak valid')
+    base_url = str(data.get('base_url') or '').strip().rstrip('/')
+    if not re.match(r'^https?://[^\s/]+', base_url):
+        raise ValueError('Base URL harus diawali http:// atau https://')
+    models = data.get('models')
+    if isinstance(models, str):
+        models = models.replace('\n', ',').split(',')
+    models = list(dict.fromkeys(m.strip() for m in models or [] if m.strip()))
+    if not models or len(models) > 30 or not all(MODEL.match(m) for m in models):
+        raise ValueError('Isi 1-30 nama model, dipisah koma')
+    with connect(write=True) as con:
+        row = con.execute('SELECT data FROM providers WHERE name = ?', (name,)).fetchone()
+        key = str(data.get('api_key') or '').strip() or (json.loads(row[0]).get('api_key', '') if row else '')
+        record = {'type': kind, 'label': str(data.get('label') or '').strip()[:60] or name,
+                  'base_url': base_url, 'api_key': key, 'models': models}
+        con.execute('INSERT INTO providers (name, data) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET data = excluded.data',
+                    (name, json.dumps(record, ensure_ascii=False)))
+
+
+def delete_provider(name):
+    with connect(write=True) as con:
+        con.execute('DELETE FROM providers WHERE name = ?', (name,))
+
+
+def describe_providers():
+    """Providers for the UI, with only a hint of the key."""
+    return [{'name': name, 'type': p['type'], 'label': p['label'], 'base_url': p['base_url'], 'models': p['models'],
+             'key_hint': '••••' + p['api_key'][-4:] if len(p['api_key']) >= 8 else '••••' if p['api_key'] else ''}
+            for name, p in providers().items()]
