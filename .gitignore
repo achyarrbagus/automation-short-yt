@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+credentials/
+outputs/
+__pycache__/
+
+.venv/
+
+assets/audio/*.dat
+assets/audio/*.wav
