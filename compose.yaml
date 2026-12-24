@@ -1,0 +1,42 @@
+services:
+  elevenlabs-voice:
+    image: python:3.12-slim
+    working_dir: /workspace
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./scripts:/workspace/scripts:ro
+      - ./outputs:/workspace/outputs
+    entrypoint: ["python", "scripts/elevenlabs_voice.py"]
+    command: ["--help"]
+
+  automation:
+    image: animation-short-automation:latest
+    build: .
+    working_dir: /workspace
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./:/workspace
+      - ${HOME}/.codex/auth.json:/root/.codex/auth.json:ro
+    profiles: ["automation"]
+
+  scheduler:
+    image: animation-short-automation:latest
+    build: .
+    working_dir: /workspace
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      AUTOMATION_TIMEZONE: Asia/Jakarta
+      AUTOMATION_HOUR: "8"
+      AUTOMATION_MINUTE: "0"
+    volumes:
+      - ./:/workspace
+      - ${HOME}/.codex/auth.json:/root/.codex/auth.json:ro
+    entrypoint: ["python", "scripts/scheduler.py"]
+    restart: unless-stopped
+    profiles: ["scheduler"]

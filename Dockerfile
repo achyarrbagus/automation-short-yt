@@ -1,0 +1,10 @@
+FROM node:22-trixie-slim
+ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 LEMO_ANGLE=swiftshader
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv python3-pip ffmpeg git ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN npm install --global @openai/codex
+RUN git clone --filter=blob:none --no-checkout --depth 1 https://github.com/lemomo-ai/lemo-opuscar.git /opt/lemo-opuscar && cd /opt/lemo-opuscar && git fetch --depth 1 origin 439b98af08b04400f8fd8a8dd19cd773c0c96532 && git sparse-checkout init --no-cone && git sparse-checkout set --no-cone '/*' '!/styles/*/demo/' '!/styleboard/' '!/docs/readme/' '!/docs/cover.jpg' '!/styles/*/poster.jpg' && git checkout FETCH_HEAD && npm ci && node node_modules/playwright-core/cli.js install --with-deps chromium-headless-shell
+WORKDIR /workspace
+COPY requirements.txt /tmp/requirements.txt
+RUN python3 -m venv /opt/app-venv && /opt/app-venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt -r /opt/lemo-opuscar/requirements.txt && ln -s /opt/app-venv /opt/lemo-opuscar/.venv
+ENV PATH="/opt/app-venv/bin:${PATH}"
+ENTRYPOINT ["python", "scripts/run_daily.py"]
