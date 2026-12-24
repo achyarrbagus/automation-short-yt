@@ -12,6 +12,8 @@ from validate_video import validate
 
 ROOT = Path(__file__).resolve().parent.parent
 TOKEN = ROOT / 'credentials' / 'youtube-token.json'
+# Channel ID, not handle: handles can be renamed (@clipper_kecil is now @shorttku).
+CHANNEL_ID = 'UCObelJAp5scW9P6Iey80H3A'
 
 
 def main():
@@ -35,8 +37,8 @@ def main():
     creds = Credentials.from_authorized_user_file(str(TOKEN))
     youtube = build('youtube', 'v3', credentials=creds)
     channels = youtube.channels().list(part='snippet', mine=True).execute().get('items', [])
-    if len(channels) != 1 or channels[0]['snippet'].get('customUrl', '').lower() != '@clipper_kecil':
-        raise SystemExit('Authorized channel is not @clipper_kecil')
+    if len(channels) != 1 or channels[0]['id'] != CHANNEL_ID:
+        raise SystemExit(f'Authorized channel is not {CHANNEL_ID}')
     body = {'snippet': {'title': data['title'], 'description': data['description'],
                         'tags': data.get('tags', []), 'categoryId': '28', 'defaultLanguage': 'id'},
             'status': {'privacyStatus': 'private', 'publishAt': when.astimezone(dt.timezone.utc).isoformat().replace('+00:00','Z'),

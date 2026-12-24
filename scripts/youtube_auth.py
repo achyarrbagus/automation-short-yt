@@ -6,6 +6,8 @@ from pathlib import Path
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 
+from upload_youtube import CHANNEL_ID
+
 ROOT = Path(__file__).resolve().parent.parent
 CLIENT = ROOT / 'credentials' / 'youtube-oauth.json'
 TOKEN = ROOT / 'credentials' / 'youtube-token.json'
@@ -26,8 +28,8 @@ def main():
     for channel in channels:
         snippet = channel['snippet']
         print('Authorized channel:', snippet.get('title', ''), snippet.get('customUrl', ''), channel['id'])
-    if len(channels) != 1 or channels[0]['snippet'].get('customUrl', '').lower() != '@clipper_kecil':
-        raise SystemExit('Channel does not match @clipper_kecil; token was not saved. Try the correct account/channel.')
+    if len(channels) != 1 or channels[0]['id'] != CHANNEL_ID:
+        raise SystemExit(f'Channel does not match {CHANNEL_ID}; token was not saved. Try the correct account/channel.')
     TOKEN.parent.mkdir(parents=True, exist_ok=True)
     TOKEN.touch(mode=0o600, exist_ok=True)
     TOKEN.chmod(0o600)

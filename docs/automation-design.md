@@ -27,4 +27,4 @@ Every day, produce three separate vertical videos in Indonesian, each approximat
 
 The Docker pipeline generated three test videos and uploaded one private test. The scheduler is active; an unattended scheduled run and public scheduling remain unverified. Caption accuracy and news facts require review; see README.md.
 
-Target channel: https://www.youtube.com/@clipper_kecil. The local OAuth helper verifies the authenticated channel handle before saving a token. OAuth authorization has been performed and the channel identity was verified.
+Target channel: https://www.youtube.com/@shorttku (formerly @clipper_kecil), channel ID UCObelJAp5scW9P6Iey80H3A. The local OAuth helper and the uploader verify the channel ID, which survives handle changes. OAuth authorization has been performed and the channel identity was verified.
