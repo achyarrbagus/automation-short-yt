@@ -34,11 +34,16 @@ def main():
     parser.add_argument('--single', action='store_true', help='Generate one local preview')
     parser.add_argument('--agent', choices=sorted(AGENTS), default=store.setting('AUTOMATION_AGENT', 'codex'),
                         help='Production agent (default: AUTOMATION_AGENT setting or codex)')
+    parser.add_argument('--request-file', type=Path,
+                        help='Text file with the user\'s idea or narration script for this batch')
     args = parser.parse_args()
     if args.agent not in AGENTS:
         parser.error(f'Unknown agent {args.agent!r}; choose from {", ".join(sorted(AGENTS))}')
     if args.single and (args.upload or args.public_now or not args.batch):
         parser.error('--single requires a separate --batch and local output')
+    request = args.request_file.read_text(encoding='utf-8').strip() if args.request_file else ''
+    if args.request_file and not request:
+        parser.error('--request-file is empty')
     if not args.profile:
         available = profiles.names()
         if len(available) != 1:
@@ -67,6 +72,14 @@ Work inside {out} and create separate directories story-1, story-2, story-3. Avo
     if args.single:
         prompt = prompt.replace(f'three DIFFERENT {topic} videos', f'ONE {topic} video').replace('3 separate vertical','one vertical').replace('create separate directories story-1, story-2, story-3','create ONLY story-1').replace(f'{slots} respectively', profile['slots'][-1])
         prompt += ' Only one film. Use richly illustrated moving scenes, layered depth and closeups, no slideshow. Avoid depicting public figures or copyrighted characters. Use the existing Python venv. No upload.'
+    if request:
+        derive = '' if args.single else ' For three videos, derive three distinct stories or angles from it.'
+        prompt += f'''
+USER CONTENT REQUEST from the channel owner; it decides the topic and script:
+<<<
+{request}
+>>>
+If it is a complete narration script, use it as the narration, editing only for factual accuracy, the target length and the opening hook. If it is an idea, topic or outline, research it and write the script from it.{derive} It replaces the default topic choice and the rule against repeating earlier stories, but not the verification, sourcing, safety and output rules above: correct or drop claims that cannot be verified with credible sources and note each change in the story's script folder.'''
     log = out / 'production.log'
     with log.open('w', encoding='utf-8') as f:
         f.write(f'Agent: {args.agent}\nProfile: {profile["name"]}\n')

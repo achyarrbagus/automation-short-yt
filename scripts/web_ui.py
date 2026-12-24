@@ -28,6 +28,8 @@ JOBS = OUTPUTS / 'ui-jobs.json'
 ZONE = ZoneInfo('Asia/Jakarta')
 AGENTS = ('claude', 'codex', 'opencode')
 EXIT_MARK = 'UI_EXIT'
+REQUEST_FILE = 'request.txt'  # user's idea or script for one batch
+REQUEST_MAX = 8000
 sys.path.insert(0, str(ROOT / 'scripts'))
 from validate_video import validate  # noqa: E402
 import profiles  # noqa: E402
@@ -237,6 +239,7 @@ def batches(profile):
         job = jobs.get(r)
         status, code = job_status(job) if job else (None, None)
         log = d / 'production.log'
+        request = d / REQUEST_FILE
         last = max((p.stat().st_mtime for p in own_files(d)), default=d.stat().st_mtime)
         if not status:
             if stories and all(s.get('title') for s in stories):
@@ -254,6 +257,7 @@ def batches(profile):
             'status': status, 'exit_code': code,
             'log': tail(ROOT / job['log']) if job and status in ('failed', 'stopped') else '',
             'stories': stories,
+            'request': request.read_text(encoding='utf-8').strip() if request.is_file() else '',
         })
     return result
 
@@ -315,9 +319,12 @@ def scheduler_action(action):
 
 # ---------- actions ----------
 
-def generate(profile, agent, count):
+def generate(profile, agent, count, request=''):
     if agent not in AGENTS or count not in (1, 3):
         raise ValueError('Agent atau jumlah tidak valid')
+    request = str(request or '').strip()
+    if len(request) > REQUEST_MAX:
+        raise ValueError(f'Prompt terlalu panjang (maks {REQUEST_MAX} karakter)')
     if running_job(lambda j: j['kind'] == 'generate'):
         raise ValueError('Masih ada produksi yang berjalan; tunggu selesai dulu')
     stamp = now()
@@ -325,6 +332,11 @@ def generate(profile, agent, count):
     batch_dir = profile['outputs'] / stamp.date().isoformat() / f'batch-{batch}'
     command = [sys.executable, '-u', 'scripts/run_daily.py', '--date', stamp.date().isoformat(), '--profile', profile['name'],
                '--batch', batch, '--agent', agent] + (['--single'] if count == 1 else [])
+    if request:
+        # A file keeps the text out of the process list and records it next to the result.
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        (batch_dir / REQUEST_FILE).write_text(request + '\n', encoding='utf-8')
+        command += ['--request-file', rel(batch_dir / REQUEST_FILE)]
     return start_job('generate', command, batch_dir / 'ui-run.log', agent=agent, count=count,
                      batch_dir=rel(batch_dir), profile=profile['name'])
 
@@ -555,7 +567,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/api/auth':
                 return self.send_json({'ok': True, 'job': start_auth(profile, data.get('platform', 'youtube'))})
             if self.path == '/api/generate':
-                job = generate(profile, data.get('agent'), int(data.get('count', 1)))
+                job = generate(profile, data.get('agent'), int(data.get('count', 1)), data.get('request', ''))
                 return self.send_json({'ok': True, 'job': job})
             if self.path == '/api/upload':
                 job = upload(profile, str(data.get('manifest', '')), data.get('mode'))
@@ -694,6 +706,9 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .field{display:grid;gap:5px;font-size:12.5px;color:var(--muted);font-weight:500}
 .field select,.field input,.field textarea{width:100%;font-size:14.5px;font-weight:400;color:var(--ink)}
 .make{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px}
+.req{margin-bottom:12px}
+.req textarea{resize:vertical}
+.batch-req{margin:10px 18px 0;font-size:12.5px;color:var(--muted);white-space:pre-wrap;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 .note{display:flex;gap:8px;align-items:flex-start;font-size:12.5px;color:var(--muted);margin-top:12px}
 .note svg{margin-top:2px}
 /* switch */
@@ -803,6 +818,7 @@ code{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--chip
       <label class="field">Agent<select id="agent"></select></label>
       <label class="field">Jumlah<select id="count"><option value="1">1 video (pratinjau)</option><option value="3">3 video (paket harian)</option></select></label>
     </div>
+    <label class="field req">Prompt / naskah (opsional)<textarea id="request" rows="4" maxlength="8000" placeholder="Kosong = agent memilih berita sesuai niche channel. Isi ide, topik, poin-poin, atau naskah narasi lengkap."></textarea><span class="xs">Fakta tetap dicek ke sumber; klaim yang tidak terverifikasi diperbaiki atau dibuang.</span></label>
     <button class="primary" id="go" style="width:100%">Buat video</button>
     <div class="note"><span data-i="info"></span><span>Hasil disimpan di folder channel ini. Tidak ada yang diunggah sampai kamu menekan tombol upload.</span></div>
   </section>
@@ -1045,6 +1061,7 @@ function render(){
     el('div',{class:'batch-head'},el('b',{},b.name),
       el('span',{class:'pill '+cls},b.status==='running'?el('span',{class:'dot pulse'}):null,label+(b.exit_code?' (exit '+b.exit_code+')':'')),
       b.agent?pill(b.agent):null,el('span',{class:'muted xs upd'},'diperbarui '+fmtTime(b.updated))),
+    b.request?el('div',{class:'batch-req',title:b.request},'Prompt: '+b.request):null,
     b.log?el('pre',{},b.log):null,
     el('div',{class:'batch-body'},b.stories.length?b.stories.map(s=>renderStory(s,b)):el('div',{class:'empty'},b.status==='running'?'Riset & naskah sedang dikerjakan agent…':'Belum ada cerita')))};
   put($('#batches'),...(live.length?live.map(card):[el('section',{class:'card empty'},'Belum ada produksi. Klik "Buat video" untuk mulai.')]),
@@ -1113,9 +1130,9 @@ $('#setForm').onsubmit=async e=>{
     if(!s.secret)values[s.key]=v;else if(v)values[s.key]=v;else if(cleared.has(s.key))values[s.key]=null}
   try{await post('/api/settings',{values});$('#setDlg').close();toast('Pengaturan disimpan');refresh()}catch(err){toast(err.message)}};
 $('#profile').onchange=e=>{profile=e.target.value;try{localStorage.setItem('profile',profile)}catch(_){}openVideos.clear();state=null;refresh()};
-$('#go').onclick=async()=>{const agent=$('#agent').value,count=+$('#count').value;
-  if(!confirm('Buat '+count+' video untuk '+current().label+' dengan '+agent+'? Memakai kuota agent dan kredit ElevenLabs.'))return;
-  try{await post('/api/generate',{agent,count});toast('Produksi dimulai');refresh()}catch(e){toast(e.message)}};
+$('#go').onclick=async()=>{const agent=$('#agent').value,count=+$('#count').value,request=$('#request').value.trim();
+  if(!confirm('Buat '+count+' video untuk '+current().label+' dengan '+agent+(request?' dari prompt kamu':'')+'? Memakai kuota agent dan kredit ElevenLabs.'))return;
+  try{await post('/api/generate',{agent,count,request});$('#request').value='';toast('Produksi dimulai');refresh()}catch(e){toast(e.message)}};
 refresh();setInterval(refresh,4000);
 </script>
 </body>
