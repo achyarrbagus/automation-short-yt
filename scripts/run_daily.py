@@ -45,6 +45,32 @@ def provider_env(name, custom, model):
     return {'OPENCODE_CONFIG_CONTENT': json.dumps(config), 'CUSTOM_PROVIDER_API_KEY': key}
 
 
+def account_attempt(run_agent, env, out, log, note):
+    """attempt(account, overrides) for accounts.run_with_fallback around run_agent(child_env), which logs to log."""
+    attempts = []
+
+    def attempt(account, overrides):
+        """One agent run with an account's environment; returns its exit code and the tail of its output."""
+        if attempts:  # a retry starts from a clean batch so stale stories cannot pass validation
+            for story in out.glob('story-*'):
+                if story.is_dir():
+                    shutil.rmtree(story)
+        attempts.append(account)
+        if account:
+            note(f'--- attempt {len(attempts)} (account {account["name"]}) ---')
+        child_env = {**env, **overrides}
+        for key, value in overrides.items():
+            if value is None:
+                child_env.pop(key)
+        start = log.stat().st_size
+        code = run_agent(child_env)
+        with log.open('rb') as f:
+            f.seek(max(start, log.stat().st_size - 4 * accounts.TAIL))  # limit detection reads only the tail
+            return code, f.read().decode('utf-8', 'replace')
+
+    return attempt
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--date', default=dt.datetime.now(ZONE).date().isoformat())
@@ -143,33 +169,12 @@ If it is a complete narration script, use it as the narration, editing only for 
     if custom or args.agent not in accounts.AGENTS:
         returncode = run_agent(env)
     else:
-        attempts = []
-
         def note(line):
             with log.open('a', encoding='utf-8') as f:
                 f.write(line + '\n')
 
-        def attempt(account, overrides):
-            """One agent run with an account's environment; returns its exit code and the tail of its output."""
-            if attempts:  # a retry starts from a clean batch so stale stories cannot pass validation
-                for story in out.glob('story-*'):
-                    if story.is_dir():
-                        shutil.rmtree(story)
-            attempts.append(account)
-            if account:
-                note(f'--- attempt {len(attempts)} (account {account["name"]}) ---')
-            child_env = {**env, **overrides}
-            for key, value in overrides.items():
-                if value is None:
-                    child_env.pop(key)
-            start = log.stat().st_size
-            code = run_agent(child_env)
-            with log.open('rb') as f:
-                f.seek(max(start, log.stat().st_size - 4 * accounts.TAIL))  # limit detection reads only the tail
-                return code, f.read().decode('utf-8', 'replace')
-
         try:
-            returncode = accounts.run_with_fallback(args.agent, attempt, note)
+            returncode = accounts.run_with_fallback(args.agent, account_attempt(run_agent, env, out, log, note), note)
         except accounts.AllLimited as error:
             raise SystemExit(str(error))
     if returncode:
