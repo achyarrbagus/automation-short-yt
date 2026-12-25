@@ -43,6 +43,7 @@ services:
       - "127.0.0.1:8765:8765"
       - "127.0.0.1:8766:8766"
       - "127.0.0.1:${TIKTOK_REDIRECT_PORT:-3455}:${TIKTOK_REDIRECT_PORT:-3455}"
+      - "127.0.0.1:${INSTAGRAM_REDIRECT_PORT:-3456}:${INSTAGRAM_REDIRECT_PORT:-3456}"
     volumes:
       - ./:/workspace
       - ${HOME}/.codex/auth.json:/root/.codex/auth.json:ro
