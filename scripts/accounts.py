@@ -16,6 +16,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -224,7 +225,8 @@ DEFAULT_RESET = timedelta(hours=5)
 #           "Claude usage limit reached. Your limit will reset at 9am"
 #           "Claude AI usage limit reached|1767240000"
 #   devin:  no real output seen yet; guessed from "You are out of ACUs", "out of credits", "Usage limit reached",
-#           "quota exceeded". The reset is always the 5-hour default.
+#           "quota exceeded". Any reset time in the text falls through to the Claude-style clock/epoch parser,
+#           else the 5-hour default applies.
 LIMIT_PATTERNS = {
     'codex': re.compile(r"hit your usage limit|usage limit.{0,80}try again in", re.I | re.S),
     'claude': re.compile(r"hit your (?:\w+ )?limit|limit reached\s*[\u00b7\u2219\u2022]\s*resets|usage limit reached",
@@ -362,8 +364,10 @@ def login_codex(name, label='', codex='codex'):
 
 
 def login_code_pipe(name):
-    """FIFO through which the UI hands the pasted sign-in code to a waiting Devin login."""
-    return devin_home(name) / 'login-code.fifo'
+    """FIFO through which the UI hands the pasted sign-in code to a waiting Devin login. It lives in container-local temp
+    storage, not in the credentials bind mount, where mkfifo can fail."""
+    _check_name(name)
+    return Path(tempfile.gettempdir()) / 'devin-login' / f'{name}.fifo'
 
 
 def _read_code(fd, proc, deadline):
@@ -393,11 +397,13 @@ def login_devin(name, label='', devin='devin', timeout=300):
     pipe = login_code_pipe(name)
     deadline = time.monotonic() + timeout
     fds, proc = [], None
+    tmp = pipe.with_name(pipe.name + '.tmp')
     sys.stdout.flush()
     try:
         # Open under a temporary name, then rename: once the pipe exists, someone is reading it. Our own idle writer
         # keeps the reader from seeing end-of-file, so select() just waits for the code or the deadline.
-        tmp = pipe.with_name(pipe.name + '.tmp')
+        pipe.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp.unlink(missing_ok=True)
         os.mkfifo(tmp, 0o600)
         fds.append(os.open(tmp, os.O_RDONLY | os.O_NONBLOCK))
         fds.append(os.open(tmp, os.O_WRONLY | os.O_NONBLOCK))
@@ -408,7 +414,7 @@ def login_devin(name, label='', devin='devin', timeout=300):
         for fd in fds:
             os.close(fd)
         fds = []
-        pipe.unlink()
+        pipe.unlink(missing_ok=True)
         returncode = None
         if code is not None or proc.poll() is not None:
             try:
@@ -439,8 +445,11 @@ def login_devin(name, label='', devin='devin', timeout=300):
                 pass
         for fd in fds:
             os.close(fd)
+        pipe.unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
         shutil.rmtree(home, ignore_errors=True)
         raise
+    pipe.unlink(missing_ok=True)
     shutil.rmtree(home, ignore_errors=True)
     return returncode or 1
 

@@ -434,6 +434,8 @@ class DevinLoginTest(AccountsTestCase):
         path.chmod(0o755)
         self.devin = str(path)
         self.out = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'out.log'
+        self.tmpdir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(accounts.tempfile, 'gettempdir', return_value=str(self.tmpdir)))
 
     def names(self):
         return [a['name'] for a in accounts.list_accounts('devin')]
@@ -522,6 +524,21 @@ class DevinLoginTest(AccountsTestCase):
         with self.assertRaises(ValueError):
             accounts.login_devin('d1', devin=self.devin, timeout=1)
         self.assertTrue((home / 'credentials.toml').is_file())
+
+    def test_login_pipe_is_container_local(self):
+        pipe = accounts.login_code_pipe('d1')
+        self.assertEqual(pipe, self.tmpdir / 'devin-login' / 'd1.fifo')
+        self.assertFalse(str(pipe).startswith(str(accounts.DEVIN_DIR)))
+
+    def test_login_leaves_no_fifo_and_dir_is_private(self):
+        thread, result, restore = self.start('d1')
+        try:
+            self.wait_for_pipe('d1')
+            self.assertEqual((self.tmpdir / 'devin-login').stat().st_mode & 0o777, 0o700)
+            accounts.submit_login_code('d1', 'BAD')
+        finally:
+            self.finish(thread, restore)
+        self.assertEqual(list((self.tmpdir / 'devin-login').iterdir()), [])
 
     def test_submit_without_waiting_login(self):
         with self.assertRaisesRegex(ValueError, 'Tidak ada login Devin yang menunggu kode'):

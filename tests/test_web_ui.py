@@ -77,6 +77,36 @@ class AccountLoginStatusTest(unittest.TestCase):
             web_ui.start_account_login({'agent': 'claude', 'name': 'a', 'label': ''})
 
 
+class LoginCodeRouteTest(unittest.TestCase):
+    def post(self):
+        from http.server import ThreadingHTTPServer
+        import threading
+        import urllib.error
+        import urllib.request
+        server = ThreadingHTTPServer(('127.0.0.1', 0), web_ui.Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        host = f'127.0.0.1:{server.server_address[1]}'
+        req = urllib.request.Request(f'http://{host}/api/account/login-code', method='POST',
+                                     data=json.dumps({'name': 'a', 'code': 'SECRET'}).encode(),
+                                     headers={'X-Requested-With': 'ui', 'Content-Type': 'application/json'})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def test_oserror_becomes_error_response(self):
+        with mock.patch.object(web_ui.accounts, 'submit_login_code', side_effect=OSError(5, 'SECRET boom')):
+            status, body = self.post()
+        self.assertEqual(status, 400)
+        self.assertFalse(body['ok'])
+        self.assertTrue(body['error'])
+        self.assertNotIn('SECRET', body['error'])
+
+
 class ListModelsTest(unittest.TestCase):
     def test_list_models_devin_empty(self):
         with mock.patch.object(web_ui.subprocess, 'run', side_effect=AssertionError('no CLI call')):

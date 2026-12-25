@@ -728,7 +728,10 @@ class Handler(BaseHTTPRequestHandler):
                 start_account_login(data)
                 return self.send_json({'ok': True})
             if self.path == '/api/account/login-code':
-                accounts.submit_login_code(str(data.get('name', '')), str(data.get('code', '')))
+                try:
+                    accounts.submit_login_code(str(data.get('name', '')), str(data.get('code', '')))
+                except OSError:
+                    return self.send_json({'ok': False, 'error': 'Kode gagal dikirim ke login Devin'}, 400)
                 return self.send_json({'ok': True})
             profile = profiles.load(str(data.get('profile', '')))
             if self.path == '/api/profile/update':
@@ -1370,6 +1373,7 @@ function renderAccounts(){
   // The latest login shows under its own agent: Codex shows a one-time code, Devin asks for the code from its page.
   const sendCode=async()=>{const code=dv.code.value.trim();
     try{await post('/api/account/login-code',{name:login.account,code});dv.code.value='';toast('Kode dikirim; menunggu Devin')}catch(e){toast(e.message)}};
+  dv.code.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();sendCode()}});
   const loginBox=agent=>!login||(login.agent||'codex')!==agent?null:running?el('div',{class:'auth-box wait'},
       el('div',{},el('span',{class:'dot pulse'}),' Menunggu login '+ACCT_AGENTS[agent]+' untuk akun '+login.account+'.'),
       login.url?el('a',{class:'btn primary sm',href:login.url,target:'_blank',rel:'noopener'},'Buka halaman login ',ic('ext')):el('span',{class:'xs'},'Menyiapkan link login…'),
