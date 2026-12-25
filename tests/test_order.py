@@ -186,6 +186,21 @@ class DetectTest(OrderTestCase):
         self.assertIsNotNone(order.detect(row('opencode'), 'opencode', 'HTTP 429', self.now))
         self.assertIsNotNone(order.detect(gw, 'claude', 'Credit balance is too low', self.now))
 
+    def test_bare_429_is_not_a_limit(self):
+        gw = row('gw', 'provider')
+        self.assertIsNone(order.detect(gw, 'opencode', 'rendered 429 frames', self.now))
+        for text in ('HTTP 429 Too Many Requests', 'Error code: 429'):
+            self.assertIsNotNone(order.detect(gw, 'opencode', text, self.now), text)
+
+    def test_delete_provider_clears_its_limit_mark(self):
+        self.save_provider('gw')
+        order.mark(row('gw', 'provider'), self.now + accounts.DEFAULT_RESET, 'limit')
+        with store.connect() as con:
+            self.assertEqual(con.execute('SELECT COUNT(*) FROM account_limits').fetchone()[0], 1)
+        store.delete_provider('gw')
+        with store.connect() as con:
+            self.assertEqual(con.execute('SELECT COUNT(*) FROM account_limits').fetchone()[0], 0)
+
     def test_generic_limit_not_for_subscription_agents(self):
         self.assertIsNone(order.detect(row('codex'), 'codex', 'rate limit exceeded', self.now))
         self.assertIsNotNone(order.detect(row('codex'), 'codex', "You've hit your usage limit", self.now))

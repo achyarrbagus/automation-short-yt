@@ -173,6 +173,7 @@ def save_provider(name, data):
 def delete_provider(name):
     with connect(write=True) as con:
         con.execute('DELETE FROM providers WHERE name = ?', (name,))
+        con.execute('DELETE FROM account_limits WHERE agent = ? AND name = ?', ('provider', name))
 
 
 def describe_providers():

@@ -308,11 +308,15 @@ def agent_from_log(log):
     agent = first.split(':', 1)[1].strip()
     if agent != 'otomatis':
         return agent
-    key = ('provider', str(log), log.stat().st_mtime, log.stat().st_size)
-    if key not in _cache:
-        found = PROVIDER_LINE.findall(log.read_text(encoding='utf-8', errors='replace'))
-        _cache[key] = found[-1] if found else agent
-    return _cache[key]
+    try:
+        st = log.stat()
+        key = ('provider', str(log), st.st_mtime, st.st_size)
+        if key not in _cache:
+            found = PROVIDER_LINE.findall(log.read_text(encoding='utf-8', errors='replace'))
+            _cache[key] = found[-1] if found else agent
+        return _cache[key]
+    except OSError:
+        return agent
 
 
 def model_from_log(log):
@@ -1206,7 +1210,7 @@ async function schedAct(action){
   const s=state.scheduler;
   if(action==='start'){
     if(!s.auto_profiles.length&&!confirm('Belum ada channel otomatis; scheduler tidak akan membuat apa pun. Tetap nyalakan?'))return;
-    let msg='Nyalakan scheduler? Setiap hari ia membuat 3 video dengan agent '+s.agent+' dan menjadwalkan upload public untuk channel: '+(s.auto_profiles.join(', ')||'-')+'.';
+    let msg='Nyalakan scheduler? Setiap hari ia membuat 3 video mengikuti urutan provider '+s.order+' dan menjadwalkan upload public untuk channel: '+(s.auto_profiles.join(', ')||'-')+'.';
     if(s.runs_immediately.length)msg+='\n\nPERHATIAN: hari ini belum jalan dan jamnya sudah lewat untuk '+s.runs_immediately.join(', ')+', jadi produksi + upload langsung dimulai dalam 1 menit.';
     if(!confirm(msg))return;
   }else if(s.current&&!confirm('Matikan scheduler? Produksi '+s.current+' yang sedang berjalan tetap diselesaikan.'))return;
@@ -1512,7 +1516,7 @@ function acctHint(){
   // Automatic mode: the first usable row of the order. Otherwise which account the chosen agent starts with
   // (codex/claude/devin only, not opencode or custom providers).
   if($('#agent').value==='auto'){const first=(state.order||{}).first;
-    return put($('#acctHint'),first?el('span',{class:'muted'},'Mulai dengan: '+first):el('span',{class:'warn'},'Semua provider kena limit'))}
+    return put($('#acctHint'),first?el('span',{class:'muted'},'Mulai dengan: '+first):el('span',{class:'warn'},((state.order||{}).rows||[]).some(r=>r.state==='limit')?'Semua provider kena limit':'Tidak ada provider yang bisa dipakai'))}
   const list=(state.accounts||{})[$('#agent').value]||[],free=list.find(a=>!a.limited_until);
   put($('#acctHint'),!list.length?null:free?el('span',{class:'muted'},'Akun: '+free.label):
     el('span',{class:'warn'},'Semua akun kena limit sampai '+

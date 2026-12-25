@@ -207,6 +207,15 @@ class MainTest(unittest.TestCase):
         self.assertEqual(order.status({'kind': 'agent', 'name': 'opencode', 'model': ''},
                                       accounts.datetime.now(accounts.ZONE))['state'], order.LIMITED)
 
+    def test_auto_no_saved_order_falls_to_devin(self):
+        os.environ.pop('AUTOMATION_AGENT', None)
+        self.save_devin('d1')
+        self.behave('codex', CODEX_LIMIT)
+        error, log, _ = self.main()
+        self.assertIsNone(error)
+        self.assertIn('Semua akun codex kena limit, pindah ke devin (default)', log)
+        self.assertEqual([c['agent'] for c in self.calls()], ['codex', 'devin'])
+
     def test_auto_non_limit_failure_names_row(self):
         order.save([{'kind': 'agent', 'name': 'codex', 'model': 'gpt-5'}, {'kind': 'agent', 'name': 'claude'}])
         self.behave('codex', 'print("render failed"); sys.exit(3)')

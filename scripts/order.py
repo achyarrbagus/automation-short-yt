@@ -17,11 +17,12 @@ from accounts import AllLimited, ZONE
 AGENT_NAMES = ('codex', 'claude', 'devin', 'opencode')
 KEY = 'PROVIDER_ORDER'
 # Generic API limit messages, for custom providers and opencode, on top of the CLI's own patterns. Written against:
-#   "429 Too Many Requests", "Error: rate limit exceeded", "Rate limit reached for requests"
+#   "HTTP 429 Too Many Requests", "Error code: 429", "Error: rate limit exceeded", "Rate limit reached for requests"
 #   "insufficient credits" / "Insufficient balance" / "insufficient_quota" style "insufficient quota"
 #   "You exceeded your current quota" is not matched; "quota exceeded" is
+#   A bare 429 ("rendered 429 frames") is not matched; it needs HTTP context.
 #   Anthropic: "Your credit balance is too low to access the Anthropic API"
-GENERIC_LIMIT = re.compile(r'\b429\b|rate limit|insufficient (?:credits|balance|quota)|quota exceeded'
+GENERIC_LIMIT = re.compile(r'(?:http|status|error|code)\W{0,3}429\b|\b429\W{0,3}too many requests|rate limit|insufficient (?:credits|balance|quota)|quota exceeded'
                            r'|credit balance is too low', re.I)
 READY, LIMITED, UNUSABLE = 'siap', 'limit', 'tidak bisa dipakai'
 
