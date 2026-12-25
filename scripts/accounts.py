@@ -8,8 +8,9 @@ Limits are stored apart from the accounts so the implicit account can be limited
 """
 import json
 import os
+import re
 import shutil
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -175,3 +176,56 @@ def describe(now=None):
                          'limited_until': until.astimezone(ZONE).strftime('%H:%M') if until else None})
         out[agent] = rows
     return out
+
+
+TAIL = 4000
+DEFAULT_RESET = timedelta(hours=5)
+# Each pattern was written against these messages (no real logs were available to confirm them):
+#   codex:  "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), or try again in 2 hours 13 minutes."
+#   claude: "You've hit your limit \u00b7 resets 5pm (Asia/Jakarta)"
+#           "Claude usage limit reached. Your limit will reset at 9am"
+#           "Claude AI usage limit reached|1767240000"
+LIMIT_PATTERNS = {
+    'codex': re.compile(r"hit your usage limit|usage limit.{0,80}try again in", re.I | re.S),
+    'claude': re.compile(r"hit your limit|claude (?:ai )?usage limit reached", re.I),
+}
+_TRY_AGAIN = re.compile(r'try again in ([^.\n]*)', re.I)
+_DURATION = re.compile(r'(\d+)\s*(day|hour|hr|minute|min|second|sec)', re.I)
+_UNIT_SECONDS = {'day': 86400, 'hour': 3600, 'hr': 3600, 'minute': 60, 'min': 60, 'second': 1, 'sec': 1}
+_EPOCH = re.compile(r'\|(\d{9,11})\b')
+_CLOCK = re.compile(r'resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)(?:\s*\(([\w/+-]+)\))?', re.I)
+
+
+def _reset_time(agent, text, now):
+    """Reset moment named in the message, or None when it cannot be read."""
+    if agent == 'codex':
+        m = _TRY_AGAIN.search(text)
+        parts = _DURATION.findall(m.group(1)) if m else []
+        if parts:
+            return now + timedelta(seconds=sum(int(n) * _UNIT_SECONDS[u.lower()] for n, u in parts))
+        return None
+    m = _EPOCH.search(text)
+    if m:
+        return datetime.fromtimestamp(int(m.group(1)), ZONE)
+    m = _CLOCK.search(text)
+    if m:
+        hour = int(m.group(1)) % 12 + (12 if m.group(3).lower() == 'pm' else 0)
+        try:
+            zone = ZoneInfo(m.group(4)) if m.group(4) else ZONE
+        except Exception:
+            zone = ZONE
+        local = now.astimezone(zone)
+        reset = local.replace(hour=hour, minute=int(m.group(2) or 0), second=0, microsecond=0)
+        if reset <= local:
+            reset += timedelta(days=1)
+        return reset.astimezone(ZONE)
+    return None
+
+
+def detect_limit(agent, text, now):
+    """Reset time (aware, in ZONE) if the tail of an attempt's output is a usage-limit message, else None."""
+    tail = (text or '')[-TAIL:]
+    pattern = LIMIT_PATTERNS.get(agent)
+    if not pattern or not pattern.search(tail):
+        return None
+    return _reset_time(agent, tail, now) or now + DEFAULT_RESET

@@ -112,5 +112,41 @@ class StorageTest(AccountsTestCase):
         self.assertIsNone(accounts.earliest_reset('claude'))
 
 
+class LimitTest(unittest.TestCase):
+    now = datetime(2026, 12, 25, 14, 0, tzinfo=accounts.ZONE)
+
+    def test_codex_try_again_in(self):
+        text = "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), or try again in 2 hours 13 minutes."
+        self.assertEqual(accounts.detect_limit('codex', text, self.now), self.now + timedelta(hours=2, minutes=13))
+
+    def test_codex_try_again_in_days(self):
+        text = "You've hit your usage limit. Upgrade to Pro, or try again in 1 day 3 hours."
+        self.assertEqual(accounts.detect_limit('codex', text, self.now), self.now + timedelta(hours=27))
+
+    def test_claude_resets_pm(self):
+        got = accounts.detect_limit('claude', "You've hit your limit \u00b7 resets 5pm (Asia/Jakarta)", self.now)
+        self.assertEqual(got, datetime(2026, 12, 25, 17, 0, tzinfo=accounts.ZONE))
+
+    def test_claude_reset_past_means_tomorrow(self):
+        got = accounts.detect_limit('claude', 'Claude usage limit reached. Your limit will reset at 9am', self.now)
+        self.assertEqual(got, datetime(2026, 12, 26, 9, 0, tzinfo=accounts.ZONE))
+
+    def test_claude_epoch(self):
+        got = accounts.detect_limit('claude', 'Claude AI usage limit reached|1767240000', self.now)
+        self.assertEqual(got, datetime.fromtimestamp(1767240000, accounts.ZONE))
+
+    def test_unparsed_reset_defaults_5h(self):
+        got = accounts.detect_limit('codex', "You've hit your usage limit.", self.now)
+        self.assertEqual(got, self.now + timedelta(hours=5))
+
+    def test_only_tail_counts(self):
+        text = "You've hit your usage limit. Try again in 2 hours." + 'x' * 5000
+        self.assertIsNone(accounts.detect_limit('codex', text, self.now))
+
+    def test_other_failure(self):
+        self.assertIsNone(accounts.detect_limit('codex', 'Error: render failed', self.now))
+        self.assertIsNone(accounts.detect_limit('codex', "You've hit your limit \u00b7 resets 5pm", self.now))
+
+
 if __name__ == '__main__':
     unittest.main()
