@@ -26,7 +26,7 @@ AGENTS = {
     'claude': ['claude', '-p', '--dangerously-skip-permissions',
                '--disallowedTools', 'Task', '--add-dir', '/opt/lemo-opuscar', '--'],
     'opencode': ['opencode', 'run', '--auto', '--archived', '--standalone'],
-    'devin': ['devin', '-p', '--permission-mode', 'dangerous', '--respect-workspace-trust', 'false',
+    'devin': ['devin', '--permission-mode', 'dangerous', '--respect-workspace-trust', 'false',
               '--process-model', 'in-process'],
 }
 PROVIDER_AGENTS = {'anthropic': 'claude', 'openai': 'opencode'}  # agent CLI per custom provider API format
@@ -83,6 +83,9 @@ def agent_command(agent, model):
     if model:
         # claude takes the prompt after "--", so its flags go before it.
         command = command[:-1] + ['--model', model, '--'] if agent == 'claude' else command + ['--model', model]
+    if agent == 'devin':
+        # --print takes an optional argument; keep it immediately before the prompt appended by runner.
+        command.append('--print')
     return command
 
 

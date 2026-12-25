@@ -102,12 +102,12 @@ class AccountAttemptTest(unittest.TestCase):
 
 class AgentCommandTest(unittest.TestCase):
     def test_devin_command(self):
-        base = ['devin', '-p', '--permission-mode', 'dangerous', '--respect-workspace-trust', 'false',
+        base = ['devin', '--permission-mode', 'dangerous', '--respect-workspace-trust', 'false',
                 '--process-model', 'in-process']
         fallback = run_daily.agent_command('devin', '')
-        self.assertEqual(fallback, base)
+        self.assertEqual(fallback, base + ['--print'])
         self.assertNotIn('--model', fallback)
-        self.assertEqual(run_daily.agent_command('devin', 'swe-1'), base + ['--model', 'swe-1'])
+        self.assertEqual(run_daily.agent_command('devin', 'swe-1'), base + ['--model', 'swe-1', '--print'])
 
     def test_model_flags(self):
         self.assertEqual(run_daily.agent_command('claude', 'opus')[-4:], ['/opt/lemo-opuscar', '--model', 'opus', '--'])
