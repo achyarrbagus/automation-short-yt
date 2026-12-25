@@ -248,6 +248,17 @@ class FallbackTest(AccountsTestCase):
         code, calls, _ = self.run_fallback('codex', {None: (3, 'boom')})
         self.assertEqual((code, calls), (3, [(None, {})]))
 
+    def test_no_accounts_limit_raises(self):
+        with self.assertRaises(accounts.AllLimited) as caught:
+            self.run_fallback('codex', {None: (1, "You've hit your usage limit. Try again in 2 hours.")})
+        until = (self.now + timedelta(hours=2)).strftime('%H:%M')
+        self.assertEqual(str(caught.exception), f'Semua akun codex kena limit; paling cepat reset {until}')
+        self.assertEqual(accounts.list_accounts('codex', self.now), [])
+
+    def test_no_accounts_other_failure_returns_code(self):
+        code, calls, _ = self.run_fallback('codex', {None: (1, 'render failed')})
+        self.assertEqual((code, calls), (1, [(None, {})]))
+
     def test_switch_on_limit(self):
         self.two_claude()
         code, calls, notes = self.run_fallback('claude', {'a': (1, "You've hit your limit \u00b7 resets 5pm"),
@@ -315,6 +326,14 @@ class LastResortTest(AccountsTestCase):
                                                               'devin': {'d1': (0, '')}})
         self.assertEqual(result, ('devin', 0))
         self.assertEqual(calls, [('codex', 'a'), ('devin', 'd1')])
+        self.assertIn('Semua akun codex kena limit, pindah ke Devin', notes)
+
+    def test_codex_without_accounts_limited_falls_to_devin(self):
+        self.save('devin', 'd1')
+        result, calls, notes = self.run_last_resort('codex', {'codex': {None: self.CODEX_LIMIT},
+                                                              'devin': {'d1': (0, '')}})
+        self.assertEqual(result, ('devin', 0))
+        self.assertEqual(calls, [('codex', None), ('devin', 'd1')])
         self.assertIn('Semua akun codex kena limit, pindah ke Devin', notes)
 
     def test_no_devin_account_same_error(self):

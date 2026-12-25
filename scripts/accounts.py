@@ -295,10 +295,15 @@ def run_with_fallback(agent, attempt, note, now=lambda: datetime.now(ZONE)):
     """Run attempt(account, env_overrides) through the agent's accounts until one finishes without a limit.
 
     attempt returns (exit code, output of that attempt). With no accounts it runs once as attempt(None, {}).
-    A non-limit failure returns its code without switching; AllLimited is raised when none is left.
+    A non-limit failure returns its code without switching; AllLimited is raised when none is left, and also
+    when that single run without accounts hits a limit (nothing is marked, as there is no account row).
     """
     if not list_accounts(agent, now()):
-        return attempt(None, {})[0]
+        code, output = attempt(None, {})
+        if code and (until := detect_limit(agent, output, now())):
+            raise AllLimited(f'Semua akun {agent} kena limit; paling cepat reset '
+                             f'{until.astimezone(ZONE).strftime("%H:%M")}')
+        return code
     tried = set()
     while (account := pick(agent, exclude=tried, now=now())):
         name = account['name']
