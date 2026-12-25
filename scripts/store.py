@@ -48,6 +48,10 @@ def connect(write=False):
             con.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
             con.execute('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
             con.execute('CREATE TABLE IF NOT EXISTS providers (name TEXT PRIMARY KEY, data TEXT NOT NULL)')
+            con.execute('CREATE TABLE IF NOT EXISTS accounts (agent TEXT, name TEXT, data TEXT NOT NULL, '
+                        'PRIMARY KEY (agent, name))')
+            con.execute('CREATE TABLE IF NOT EXISTS account_limits (agent TEXT, name TEXT, until TEXT NOT NULL, '
+                        'error TEXT NOT NULL, PRIMARY KEY (agent, name))')
             import_legacy(con)
             con.execute('COMMIT')
             _ready = True
