@@ -375,15 +375,91 @@ class InstagramTest(TempStoreTest):
         status, body = post('/api/instagram/clear-state', {'profile': 'p', 'manifest': self.manifest_rel})
         self.assertEqual(status, 400)
         self.assertTrue(state.exists())
-        state.write_text(json.dumps({'status': 'publishing', 'media_id': None}))
+        stuck = json.dumps({'status': 'publishing', 'media_id': None, 'container_id': 'c1'})
+        state.write_text(stuck)
         status, body = post('/api/instagram/clear-state', {'profile': 'p', 'manifest': self.manifest_rel})
         self.assertEqual((status, body['ok']), (200, True))
         self.assertFalse(state.exists())
+        # The cleared state is kept as a backup that is never read as state.
+        backups = list(self.manifest.parent.glob('instagram-upload-state.cleared-*.json'))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(), stuck)
+        story = web_ui.story_info(self.manifest.parent)
+        self.assertNotIn(instagram.STATE_FILE, story['uploads'])
         # Another profile's manifest is refused.
         profiles.create('q', {'label': 'Q', 'topic': 't', 'channel_id': '', 'auto': False})
         state.write_text(json.dumps({'status': 'started'}))
         status, body = post('/api/instagram/clear-state', {'profile': 'q', 'manifest': self.manifest_rel})
         self.assertEqual(status, 400)
+        self.assertTrue(state.exists())
+
+    def fake_jobs(self, *jobs):
+        return mock.patch.object(web_ui, 'running_job', lambda predicate: next((j for j in jobs if predicate(j)), None))
+
+    def test_instagram_check_command(self):
+        state = self.manifest.with_name(instagram.STATE_FILE)
+        state.write_text(json.dumps({'status': 'publishing', 'media_id': None, 'container_id': 'c1'}))
+        job = self.run_upload('instagram-check', 'diabaikan')
+        self.assertEqual((job['kind'], job['mode'], job['log'].name), ('upload', 'instagram-check', 'ui-instagram.log'))
+        self.assertEqual(job['command'][2:], ['scripts/instagram.py', 'publish', '--profile', 'p', '--check',
+                                              self.manifest_rel])
+        for record in ({'status': 'started'}, {'status': 'processing', 'container_id': 'c1'},
+                       {'status': 'failed', 'container_id': 'c1'},
+                       {'status': 'published', 'media_id': 'm1', 'container_id': 'c1'},
+                       {'status': 'publishing', 'media_id': 'm1', 'container_id': 'c1'}, ['x']):
+            state.write_text(json.dumps(record))
+            with self.assertRaises(ValueError):
+                self.run_upload('instagram-check')
+        state.unlink()
+        with self.assertRaises(ValueError):
+            self.run_upload('instagram-check')
+
+    def test_instagram_non_dict_state(self):
+        state = self.manifest.with_name(instagram.STATE_FILE)
+        state.write_text('["x"]')
+        with self.assertRaises(ValueError):
+            self.run_upload('instagram')
+        status, body = serve(self)('/api/instagram/clear-state', {'profile': 'p', 'manifest': self.manifest_rel})
+        self.assertEqual((status, body['ok']), (200, True))
+        self.assertFalse(state.exists())
+
+    def test_instagram_expired_token_refused(self):
+        self.token.write_text(json.dumps({'access_token': IG_TOKEN, 'expires_at': web_ui.time.time() - 10}))
+        with self.assertRaises(ValueError):
+            self.run_upload('instagram', 'caption')
+
+    def test_instagram_archived_video_refused(self):
+        story = self.root / 'outputs' / 'p' / 'archive-2026-12-24' / 'story-1'
+        story.mkdir(parents=True)
+        (story / 'manifest.json').write_text(self.manifest.read_text())
+        (story / instagram.STATE_FILE).write_text(json.dumps({'status': 'started'}))
+        rel = 'outputs/p/archive-2026-12-24/story-1/manifest.json'
+        with mock.patch.object(web_ui, 'start_job') as start, self.assertRaises(ValueError):
+            web_ui.upload(profiles.load('p'), rel, 'instagram', 'caption')
+        start.assert_not_called()
+        with self.assertRaises(ValueError):
+            web_ui.clear_instagram_state(profiles.load('p'), rel)
+        self.assertTrue((story / instagram.STATE_FILE).exists())
+
+    def test_instagram_routes_refused_while_jobs_run(self):
+        post = serve(self)
+        publish = {'kind': 'upload', 'mode': 'instagram', 'profile': 'p', 'manifest': self.manifest_rel}
+        auth = {'kind': 'auth', 'platform': 'instagram', 'profile': 'p'}
+        profiles.update('p', instagram={'account_id': None, 'username': None,
+                                        'candidates': [{'account_id': 'ig-2', 'username': 'two', 'page': 'P2'}]})
+        with self.fake_jobs(publish):
+            self.assertEqual(post('/api/instagram/select', {'profile': 'p', 'account_id': 'ig-2'})[0], 400)
+            self.assertEqual(post('/api/instagram/disconnect', {'profile': 'p'})[0], 400)
+        with self.fake_jobs(auth):
+            self.assertEqual(post('/api/instagram/disconnect', {'profile': 'p'})[0], 400)
+        self.assertTrue(self.token.exists())
+        self.assertIsNone(profiles.raw('p')['instagram']['account_id'])
+
+    def test_instagram_clear_state_refused_while_locked(self):
+        state = self.manifest.with_name(instagram.STATE_FILE)
+        state.write_text(json.dumps({'status': 'uploading'}))
+        with instagram.video_lock(self.manifest), self.assertRaises(ValueError):
+            web_ui.clear_instagram_state(profiles.load('p'), self.manifest_rel)
         self.assertTrue(state.exists())
 
     def test_state_hides_tokens(self):

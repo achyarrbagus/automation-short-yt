@@ -628,5 +628,61 @@ class WireTest(InstagramTestCase):
         self.assertEqual(params(status)['fields'], 'status_code,status')
 
 
+class CheckTest(InstagramTestCase):
+    """publish --check only reads the container status of a lost publish response; never media_publish."""
+
+    lost_response = PublishTest.lost_response
+
+    def check(self, manifest, name='p'):
+        with mock.patch('sys.stdout', new_callable=io.StringIO):
+            return instagram.check(profiles.load(name), manifest)
+
+    def test_check_recovers_published(self):
+        manifest = self.lost_response('PUBLISHED')
+        self.assertEqual(self.check(manifest)['status'], 'published')
+        self.assertEqual(self.state(manifest)['status'], 'published')
+        self.assertEqual(self.meta.names(), ['container-1'])
+
+    def test_check_still_uncertain(self):
+        manifest = self.lost_response('IN_PROGRESS')
+        with self.assertRaises(SystemExit):
+            self.check(manifest)
+        self.assertEqual(self.state(manifest)['status'], 'publishing')
+        self.assertNotIn('media_publish', self.meta.names())
+
+    def test_check_refuses_other_states(self):
+        self.link()
+        self.patched()
+        manifest = self.manifest()
+        with self.assertRaises(SystemExit):
+            self.check(manifest)  # no state at all
+        state = manifest.with_name(instagram.STATE_FILE)
+        for record in ({'status': 'started'}, {'status': 'processing', 'container_id': 'container-1'},
+                       {'status': 'failed', 'container_id': 'container-1'},
+                       {'status': 'published', 'container_id': 'container-1', 'media_id': 'media-1'},
+                       {'status': 'publishing', 'container_id': 'container-1', 'media_id': 'media-1'},
+                       {'status': 'publishing', 'container_id': None}):
+            state.write_text(json.dumps(record))
+            with self.assertRaises(SystemExit):
+                self.check(manifest)
+            self.assertEqual(self.state(manifest), record)
+        self.assertEqual(self.meta.calls, [])
+
+    def test_check_flag_on_cli(self):
+        manifest = self.lost_response('PUBLISHED')
+        argv = ['instagram.py', 'publish', '--profile', 'p', '--check', str(manifest)]
+        with mock.patch('sys.argv', argv), mock.patch('sys.stdout', new_callable=io.StringIO):
+            instagram.main()
+        self.assertEqual(self.state(manifest)['status'], 'published')
+        self.assertNotIn('media_publish', self.meta.names())
+
+    def test_malformed_token_is_not_logged_in(self):
+        path = instagram.token_path(profiles.load('p'))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for text in ('{"access_token": "x"}', '[1, 2]', '{"expires_at": "soon"}', '"text"'):
+            path.write_text(text)
+            self.assertIsNone(instagram.token_info(profiles.load('p')), text)
+
+
 if __name__ == '__main__':
     unittest.main()

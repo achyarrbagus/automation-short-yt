@@ -74,7 +74,8 @@ Status publikasi tersimpan di `instagram-upload-state.json` di samping manifest 
 
 - `failed`: error tampil di video dan **Publikasikan Reel** bisa dicoba lagi (Meta menolak, jadi belum ada yang tayang).
 - `published`: selesai; tidak bisa diulang atau dihapus dari UI.
-- Status lain yang berhenti di tengah, terutama `publishing` tanpa `media_id` (jawaban Meta hilang sehingga Reel mungkin sudah tayang), tampil sebagai **Perlu diperiksa**. Pemulihan: jalankan perintah `publish` di atas sekali lagi; untuk `publishing` script hanya membaca status container di Meta dan menandai `published` jika Reel sudah terbit, tanpa mempublikasikan ulang. Jika tetap tidak pasti, buka akun Instagram dan periksa apakah Reel sudah ada. Hanya jika belum ada, klik **Hapus status (sudah dicek)** (atau hapus file status) lalu publikasikan lagi. Menghapus status saat Reel sudah tayang membuat video tayang dua kali.
+- `publishing` tanpa `media_id`: jawaban Meta hilang, jadi Reel mungkin sudah tayang. Tampil sebagai **Perlu diperiksa** dengan tombol **Periksa status**. Tombol ini hanya membaca status container di Meta (`instagram.py publish --check`) dan tidak pernah mempublikasikan ulang; jika Reel sudah terbit, status menjadi `published`. Lewat terminal: `docker compose exec app python scripts/instagram.py publish --profile <nama> --check <manifest.json>`.
+- Jika **Periksa status** tetap tidak pasti, atau status lain berhenti di tengah (misalnya `uploading` setelah container mati), status juga tampil sebagai **Perlu diperiksa**. Buka akun Instagram dan periksa apakah Reel sudah ada. Hanya jika belum ada, klik **Hapus status (sudah dicek)** lalu publikasikan lagi. Status lama tidak dibuang, tetapi diganti nama menjadi `instagram-upload-state.cleared-<waktu>.json` sebagai cadangan (tidak dibaca sebagai status). Menghapus status saat Reel sudah tayang membuat video tayang dua kali.
 
 ## Database app
 

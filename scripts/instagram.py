@@ -8,6 +8,7 @@ The long-lived user token lasts about 60 days and cannot be refreshed; log in ag
 
     python3 scripts/instagram.py auth --profile P
     python3 scripts/instagram.py publish --profile P [--dry-run] [--caption-file F] <manifest>
+    python3 scripts/instagram.py publish --profile P --check <manifest>   resolve a lost publish response
 """
 import argparse
 import fcntl
@@ -196,19 +197,23 @@ def load_token(profile):
 def token_info(profile):
     """Expiry of the saved token, without the token itself; None when not logged in."""
     token = load_token(profile)
-    if not token:
-        return None
-    left = float(token['expires_at']) - time.time()
-    return {'expires_at': float(token['expires_at']), 'expires_soon': left < EXPIRES_SOON, 'expired': left <= 0}
+    try:
+        expires_at = float(token['expires_at'])
+        if not token.get('access_token'):
+            return None
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None  # a malformed token file counts as not logged in
+    left = expires_at - time.time()
+    return {'expires_at': expires_at, 'expires_soon': left < EXPIRES_SOON, 'expired': left <= 0}
 
 
 def access_token(profile):
-    token = load_token(profile)
-    if not token:
+    info = token_info(profile)
+    if not info:
         raise SystemExit(f'Instagram belum login untuk profil {profile["name"]}; login dulu')
-    if float(token['expires_at']) <= time.time():
+    if info['expired']:
         raise SystemExit(f'Login Instagram untuk profil {profile["name"]} sudah kedaluwarsa; login ulang')
-    return token['access_token']
+    return load_token(profile)['access_token']
 
 
 def receive_code(url, uri, state):
@@ -374,6 +379,21 @@ def recover(profile, path, record):
     return record
 
 
+def check(profile, manifest):
+    """Resolve a lost publish response from the container status only; refuses every other state."""
+    manifest = Path(manifest).resolve()
+    if profiles.owner(manifest) != profile['name']:
+        raise SystemExit(f'Manifest tidak berada di folder output profil {profile["name"]}')
+    path = manifest.with_name(STATE_FILE)
+    with video_lock(manifest):
+        current = read_state(path)
+        if not (current and current.get('status') == 'publishing' and not current.get('media_id')
+                and current.get('container_id')):
+            status = current.get('status') if current else 'tidak ada'
+            raise SystemExit(f'Tidak ada publikasi tidak pasti untuk diperiksa (status: {status})')
+        return recover(profile, path, current)
+
+
 def publish(profile, manifest, caption_text=None, dry_run=False):
     """Publish one validated video as a Reel; a dry run stops after Meta finishes processing it."""
     manifest = Path(manifest).resolve()
@@ -454,12 +474,18 @@ def main():
     pub.add_argument('--profile', required=True)
     pub.add_argument('--dry-run', action='store_true', help='Upload and process, but stop before media_publish')
     pub.add_argument('--caption-file', type=Path, help='UTF-8 file with the caption (default: title and description)')
+    pub.add_argument('--check', action='store_true',
+                     help='Only resolve a lost publish response from the container status; never publishes')
     pub.add_argument('manifest', type=Path)
     args = parser.parse_args()
     profile = profiles.load(args.profile)
     try:
         if args.command == 'auth':
             authorize(profile)
+        elif args.check:
+            if args.dry_run or args.caption_file:
+                raise SystemExit('--check tidak bisa digabung dengan --dry-run atau --caption-file')
+            check(profile, args.manifest.resolve())
         else:
             text = args.caption_file.read_text(encoding='utf-8') if args.caption_file else None
             publish(profile, args.manifest.resolve(), text, args.dry_run)

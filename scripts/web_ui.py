@@ -469,7 +469,7 @@ def generate(profile, agent, count, request='', model=''):
 
 def upload(profile, manifest_rel, mode, caption=None):
     flags = {'private': ['--private-test'], 'schedule': [], 'public': ['--public-now']}
-    if mode not in flags and mode not in ('tiktok', 'instagram', 'instagram-test'):
+    if mode not in flags and mode not in ('tiktok', 'instagram', 'instagram-test', 'instagram-check'):
         raise ValueError('Mode upload tidak valid')
     manifest = inside_outputs(manifest_rel)
     if manifest.name != 'manifest.json' or not manifest.is_file():
@@ -478,6 +478,8 @@ def upload(profile, manifest_rel, mode, caption=None):
         raise ValueError(f'Video ini bukan milik profile {profile["label"]}')
     if mode == 'tiktok':
         return upload_tiktok(profile, manifest, manifest_rel)
+    if mode == 'instagram-check':
+        return check_instagram(profile, manifest, manifest_rel)
     if mode in ('instagram', 'instagram-test'):
         return upload_instagram(profile, manifest, manifest_rel, caption, mode == 'instagram-test')
     if not profile['channel_id'] or not profile['token'].exists():
@@ -545,7 +547,7 @@ def upload_instagram(profile, manifest, manifest_rel, caption, test):
         raise ValueError('Video arsip tidak bisa diunggah dari sini')
     state = manifest.with_name(instagram.STATE_FILE)
     if not test and state.exists():
-        status = (read_json(state) or {}).get('status')
+        status = instagram_state(state).get('status')
         if status != 'failed':
             raise ValueError(f'Status Instagram video ini sudah ada ({status or "tidak terbaca"}); periksa dulu')
     if running_job(lambda j: j['kind'] == 'upload' and j.get('manifest') == manifest_rel):
@@ -568,13 +570,47 @@ def upload_instagram(profile, manifest, manifest_rel, caption, test):
                      profile=profile['name'])
 
 
+def instagram_state(path):
+    """The publish state as a dict; anything unreadable or not an object is {} (never 'failed')."""
+    state = read_json(path)
+    return state if isinstance(state, dict) else {}
+
+
+def uncertain_instagram(state):
+    """The publish response was lost: the Reel may be live, only the container status can tell."""
+    return state.get('status') == 'publishing' and not state.get('media_id') and bool(state.get('container_id'))
+
+
+def check_instagram(profile, manifest, manifest_rel):
+    """Run publish --check: reads the container status only and never calls media_publish."""
+    if not instagram_linked(profile):
+        raise ValueError(f'Instagram {profile["label"]} belum login atau akun belum dipilih')
+    info = instagram.token_info(profile)
+    if not info or info['expired']:
+        raise ValueError('Token Instagram sudah kedaluwarsa; login ulang')
+    if any(part.startswith('archive-') for part in Path(manifest_rel).parts):
+        raise ValueError('Video arsip tidak bisa diperiksa dari sini')
+    if not uncertain_instagram(instagram_state(manifest.with_name(instagram.STATE_FILE))):
+        raise ValueError('Status Instagram video ini tidak perlu diperiksa')
+    if running_job(lambda j: j['kind'] == 'upload' and j.get('manifest') == manifest_rel):
+        raise ValueError('Upload video ini sedang berjalan')
+    command = [sys.executable, '-u', 'scripts/instagram.py', 'publish', '--profile', profile['name'], '--check',
+               manifest_rel]
+    return start_job('upload', command, manifest.with_name('ui-instagram.log'), manifest=manifest_rel,
+                     mode='instagram-check', profile=profile['name'])
+
+
 def clear_instagram_state(profile, manifest_rel):
-    """Remove a stuck or failed publish state after the owner checked Instagram; never a published one."""
+    """Set aside a stuck or failed publish state after the owner checked Instagram; never a published one.
+
+    The state is renamed to a timestamped backup, so the container ID stays available for a later check."""
     manifest = inside_outputs(manifest_rel)
     if manifest.name != 'manifest.json' or not manifest.is_file():
         raise ValueError('Manifest tidak ditemukan')
     if profiles.owner(manifest) != profile['name']:
         raise ValueError(f'Video ini bukan milik profile {profile["label"]}')
+    if any(part.startswith('archive-') for part in Path(manifest_rel).parts):
+        raise ValueError('Video arsip tidak bisa diubah dari sini')
     state = manifest.with_name(instagram.STATE_FILE)
     if not state.exists():
         raise ValueError('Tidak ada status Instagram untuk video ini')
@@ -582,9 +618,15 @@ def clear_instagram_state(profile, manifest_rel):
         raise ValueError('Upload video ini sedang berjalan')
     try:
         with instagram.video_lock(manifest):
-            if (read_json(state) or {}).get('status') == 'published':
+            if instagram_state(state).get('status') == 'published':
                 raise ValueError('Reel ini sudah tayang; statusnya tidak bisa dihapus')
-            state.unlink()
+            stamp = dt.datetime.now(ZONE).strftime('%Y%m%d-%H%M%S')
+            backup = state.with_name(f'instagram-upload-state.cleared-{stamp}.json')
+            n = 1
+            while backup.exists():
+                n += 1
+                backup = state.with_name(f'instagram-upload-state.cleared-{stamp}-{n}.json')
+            state.rename(backup)
     except SystemExit as error:  # the lock is held by a running publish
         raise ValueError(str(error)) from None
 
@@ -892,12 +934,18 @@ class Handler(BaseHTTPRequestHandler):
                 job = upload(profile, str(data.get('manifest', '')), data.get('mode'), data.get('caption'))
                 return self.send_json({'ok': True, 'job': job})
             if self.path == '/api/instagram/select':
+                if running_job(lambda j: j['kind'] == 'upload' and str(j.get('mode', '')).startswith('instagram')
+                               and j.get('profile') == profile['name']):
+                    raise ValueError('Publikasi Instagram masih berjalan; tunggu selesai dulu')
                 instagram.select_account(profile['name'], str(data.get('account_id', '')))
                 return self.send_json({'ok': True})
             if self.path == '/api/instagram/disconnect':
                 if running_job(lambda j: j['kind'] == 'upload' and str(j.get('mode', '')).startswith('instagram')
                                and j.get('profile') == profile['name']):
                     raise ValueError('Publikasi Instagram masih berjalan; tunggu selesai dulu')
+                if running_job(lambda j: j['kind'] == 'auth' and j.get('platform') == 'instagram'
+                               and j.get('profile') == profile['name']):
+                    raise ValueError('Login Instagram masih berjalan; tunggu selesai dulu')
                 instagram.disconnect(profile['name'])
                 return self.send_json({'ok': True})
             if self.path == '/api/instagram/clear-state':
@@ -1374,7 +1422,7 @@ function renderStory(s,batch){
   if(tt)pills.push(pill('TikTok · '+({sent_to_inbox:'draft di inbox',processing:'diproses',failed:'gagal',upload_started:'status tidak pasti'}[tt.status]||tt.status),
     tt.status==='sent_to_inbox'?'ok':tt.status==='failed'?'bad':'warn'));
   const igs=s.uploads['instagram-upload-state.json'], igt=s.uploads['instagram-test-state.json'];
-  const igv=igView(igs,s.uploading_mode==='instagram');
+  const igv=igView(igs,s.uploading_mode);
   if(igv)pills.push(igs.status==='published'&&igs.permalink?el('a',{class:'pill ok',href:igs.permalink,target:'_blank',rel:'noopener'},platIco('ig'),'Instagram · tayang ',ic('ext')):
     pill('Instagram · '+igv[0],igv[1]));
   if(igt)pills.push(igt.status==='ready'?pill('Uji OK (belum tayang)','ok','check'):igt.status==='failed'?pill('Uji Instagram gagal','bad'):
@@ -1382,10 +1430,13 @@ function renderStory(s,batch){
   if(s.uploading)pills.push(el('span',{class:'pill warn'},el('span',{class:'dot pulse'}),'mengunggah…'));
   const ready=!batch.archived&&s.video&&s.valid==='ok'&&!s.uploading;
   const canIg=ready&&ig.linked&&!ig.expired&&(!igs||igs.status==='failed');
+  // Lost publish response: only the container status at Meta can tell whether the Reel is live.
+  const canCheck=!batch.archived&&!s.uploading&&ig.linked&&!ig.expired&&igs&&igs.status==='publishing'&&!igs.media_id&&!!igs.container_id;
   const igErr=igs&&igs.error&&(igv[1]!=='ok')?el('div',{class:'ig-err'},'Instagram: '+igs.error):
     igt&&igt.status==='failed'&&igt.error?el('div',{class:'ig-err'},'Uji Instagram: '+igt.error):null;
   const igBtns=[canIg?el('button',{class:'sm',onclick:()=>doUpload(s,'instagram-test')},'Uji Instagram'):null,
     canIg?el('button',{class:'sm primary',onclick:()=>doUpload(s,'instagram')},'Publikasikan Reel'):null,
+    canCheck?el('button',{class:'sm',onclick:()=>igCheck(s)},'Periksa status'):null,
     igv&&igv[2]&&!s.uploading?el('button',{class:'sm ghost danger',onclick:()=>igClear(s,igs)},'Hapus status (sudah dicek)'):null].filter(Boolean);
   const canYt=ready&&p.authorized&&!up;
   const ytBtns=[canYt&&!priv?el('button',{class:'sm',onclick:()=>doUpload(s,'private')},'Private'):null,
@@ -1410,11 +1461,13 @@ function renderStory(s,batch){
         el('button',{class:'sm',style:'margin-top:8px',onclick:()=>navigator.clipboard.writeText(s.caption).then(()=>toast('Caption disalin'),()=>toast('Gagal menyalin'))},ic('copy'),'Salin caption')):null,
       s.sources.length?el('details',{},el('summary',{},s.sources.length+' sumber'),el('ul',{class:'sources small'},s.sources.map(u=>el('li',{},el('a',{href:u,target:'_blank',rel:'noopener'},u))))):null)));
 }
-function igView(st,running){
+function igView(st,mode){
   // [label, pill class, needs a manual check]
   if(!st)return null;
   if(st.status==='published')return ['tayang','ok'];
   if(st.status==='failed')return ['gagal','bad'];
+  if(mode==='instagram-check')return ['memeriksa status','warn'];
+  const running=mode==='instagram';
   const busy={started:'dimulai',uploading:'mengunggah',processing:'diproses',publishing:'mempublikasikan'}[st.status];
   if(running&&busy)return [busy,'warn'];
   return ['Perlu diperiksa','warn',true];
@@ -1432,8 +1485,12 @@ function igCaption(s){
 }
 async function igClear(s,st){
   const u=(st&&st.username)||(current().instagram||{}).username||'';
-  if(!confirm('Hapus status Instagram untuk "'+s.title+'"?\n\nPeriksa dulu akun Instagram'+(u?' @'+u:'')+': jika Reel ini sudah tayang di sana, JANGAN hapus. Setelah status dihapus, tombol Publikasikan Reel muncul lagi dan video bisa tayang dua kali.'))return;
-  try{await post('/api/instagram/clear-state',{manifest:s.manifest});toast('Status Instagram dihapus');refresh()}catch(e){toast(e.message)}
+  if(!confirm('Hapus status Instagram untuk "'+s.title+'"?\n\nPeriksa dulu akun Instagram'+(u?' @'+u:'')+': jika Reel ini sudah tayang di sana, JANGAN hapus. Coba Periksa status dulu jika tombolnya ada. Setelah status dihapus, tombol Publikasikan Reel muncul lagi dan video bisa tayang dua kali. File status lama disimpan sebagai cadangan.'))return;
+  try{await post('/api/instagram/clear-state',{manifest:s.manifest});toast('Status Instagram dihapus (cadangan disimpan)');refresh()}catch(e){toast(e.message)}
+}
+async function igCheck(s){
+  if(!confirm('Periksa status Reel "'+s.title+'" di Instagram?\n\nHanya membaca status container di Meta; tidak mempublikasikan ulang. Jika Reel sudah terbit, status menjadi tayang. Jika masih tidak pasti, periksa akun Instagram sendiri.'))return;
+  try{await post('/api/upload',{manifest:s.manifest,mode:'instagram-check'});toast('Pemeriksaan status dimulai');refresh()}catch(e){toast(e.message)}
 }
 async function doUpload(s,mode){
   if(mode==='instagram'||mode==='instagram-test'){
@@ -1453,7 +1510,7 @@ async function doUpload(s,mode){
   if(!confirm(msg))return;
   try{await post('/api/upload',{manifest:s.manifest,mode});toast('Upload dimulai');refresh()}catch(e){toast(e.message)}
 }
-const MODES={private:'private',schedule:'terjadwal',public:'public',tiktok:'TikTok draft',instagram:'Instagram Reel','instagram-test':'Uji Instagram'};
+const MODES={private:'private',schedule:'terjadwal',public:'public',tiktok:'TikTok draft',instagram:'Instagram Reel','instagram-test':'Uji Instagram','instagram-check':'Periksa Instagram'};
 function render(){
   if(!state)return;
   $('#clock').textContent=fmtTime(state.now)+' WIB';
