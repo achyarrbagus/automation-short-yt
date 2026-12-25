@@ -22,6 +22,7 @@ class AccountsTestCase(unittest.TestCase):
         for patcher in (mock.patch.object(store, 'DB', root / 'studio.db'),
                         mock.patch.object(store, '_ready', False),
                         mock.patch.object(accounts, 'CODEX_DIR', root / 'codex'),
+                        mock.patch.object(accounts, 'DEVIN_DIR', root / 'devin'),
                         mock.patch.dict(os.environ)):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -131,6 +132,28 @@ class StorageTest(AccountsTestCase):
         self.assertIsNone(accounts.earliest_reset('claude'))
 
 
+class DevinAccountTest(AccountsTestCase):
+    def test_devin_requires_credentials(self):
+        with self.assertRaises(ValueError):
+            accounts.save_account('devin', 'd1')
+        home = accounts.devin_home('d1')
+        (home / 'devin').mkdir(parents=True)
+        (home / 'devin' / 'credentials.toml').write_text('')
+        accounts.save_account('devin', 'd1')
+        self.assertEqual([a['name'] for a in accounts.list_accounts('devin')], ['d1'])
+        accounts.delete_account('devin', 'd1')
+        self.assertFalse(home.exists())
+
+    def test_devin_env(self):
+        self.assertEqual(accounts.account_env('devin', {'name': 'd1'}),
+                         {'XDG_DATA_HOME': str(accounts.devin_home('d1'))})
+
+    def test_devin_no_env_account(self):
+        os.environ['CLAUDE_CODE_OAUTH_TOKEN'] = 'envtoken123'
+        self.assertEqual(accounts.list_accounts('devin'), [])
+        self.assertEqual(accounts.describe()['devin'], [])
+
+
 class LimitTest(unittest.TestCase):
     now = datetime(2026, 12, 25, 14, 0, tzinfo=accounts.ZONE)
 
@@ -183,6 +206,16 @@ class LimitTest(unittest.TestCase):
     def test_other_failure(self):
         self.assertIsNone(accounts.detect_limit('codex', 'Error: render failed', self.now))
         self.assertIsNone(accounts.detect_limit('codex', "You've hit your limit \u00b7 resets 5pm", self.now))
+
+    def test_devin_limit_patterns(self):
+        for text in ('You are out of ACUs', 'Error: out of credits for this billing period',
+                     'Usage limit reached for your plan', 'quota exceeded'):
+            with self.subTest(text=text):
+                self.assertEqual(accounts.detect_limit('devin', text, self.now), self.now + timedelta(hours=5))
+        self.assertIsNone(accounts.detect_limit('devin', 'Error: render failed', self.now))
+
+    def test_devin_message_not_codex_limit(self):
+        self.assertIsNone(accounts.detect_limit('codex', 'You are out of ACUs', self.now))
 
     def test_malformed_reset_defaults_5h(self):
         got = accounts.detect_limit('claude', "You've hit your limit \u00b7 resets 5:99pm", self.now)

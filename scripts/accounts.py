@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Agent accounts (Codex and Claude): ordered logins that the runner falls back through when one hits its usage limit.
+"""Agent accounts (Codex, Claude and Devin): ordered logins that the runner falls back through when one hits its usage limit.
 
 Accounts live in the studio database (credentials/studio.db); Codex logins keep their auth.json in
 credentials/agents/codex/<name>/, used as CODEX_HOME. Claude accounts hold an OAuth token; the implicit
@@ -20,9 +20,10 @@ from zoneinfo import ZoneInfo
 import store
 
 ROOT = store.ROOT
-AGENTS = ('codex', 'claude')
+AGENTS = ('codex', 'claude', 'devin')
 ENV_ACCOUNT = 'env'
 CODEX_DIR = ROOT / 'credentials' / 'agents' / 'codex'
+DEVIN_DIR = ROOT / 'credentials' / 'agents' / 'devin'  # used as XDG_DATA_HOME
 ZONE = ZoneInfo(os.environ.get('AUTOMATION_TIMEZONE', 'Asia/Jakarta'))
 # Removed from the child environment when running a saved Claude account, so neither another credential nor a
 # gateway's model mapping can override its subscription token.
@@ -47,6 +48,11 @@ def _check_name(name):
 def codex_home(name):
     _check_name(name)
     return CODEX_DIR / name
+
+
+def devin_home(name):
+    _check_name(name)
+    return DEVIN_DIR / name
 
 
 def _hint(token):
@@ -91,6 +97,8 @@ def save_account(agent, name, label='', token=''):
     token = (token or '').strip()
     if agent == 'codex' and not (codex_home(name) / 'auth.json').is_file():
         raise ValueError('Login Codex untuk akun ini belum selesai')
+    if agent == 'devin' and not (devin_home(name) / 'devin' / 'credentials.toml').is_file():
+        raise ValueError('Login Devin untuk akun ini belum selesai')
     with store.connect(write=True) as con:
         row = con.execute('SELECT data FROM accounts WHERE agent = ? AND name = ?', (agent, name)).fetchone()
         old = json.loads(row[0]) if row else None
@@ -117,6 +125,8 @@ def delete_account(agent, name):
         con.execute('DELETE FROM account_limits WHERE agent = ? AND name = ?', (agent, name))
     if agent == 'codex':
         shutil.rmtree(codex_home(name), ignore_errors=True)
+    elif agent == 'devin':
+        shutil.rmtree(devin_home(name), ignore_errors=True)
 
 
 def reorder(agent, names):
@@ -166,6 +176,8 @@ def account_env(agent, account):
     _check_agent(agent)
     if agent == 'codex':
         return {'CODEX_HOME': str(codex_home(account['name']))}
+    if agent == 'devin':
+        return {'XDG_DATA_HOME': str(devin_home(account['name']))}
     if account.get('implicit'):
         return {}
     return {'CLAUDE_CODE_OAUTH_TOKEN': account['token'], **dict.fromkeys(CLAUDE_STRIP)}
@@ -206,10 +218,14 @@ DEFAULT_RESET = timedelta(hours=5)
 #           "You've hit your weekly limit", "5-hour limit reached \u2219 resets 3pm"
 #           "Claude usage limit reached. Your limit will reset at 9am"
 #           "Claude AI usage limit reached|1767240000"
+#   devin:  no real output seen yet; guessed from "You are out of ACUs", "out of credits", "Usage limit reached",
+#           "quota exceeded". The reset is always the 5-hour default.
 LIMIT_PATTERNS = {
     'codex': re.compile(r"hit your usage limit|usage limit.{0,80}try again in", re.I | re.S),
     'claude': re.compile(r"hit your (?:\w+ )?limit|limit reached\s*[\u00b7\u2219\u2022]\s*resets|usage limit reached",
                          re.I),
+    'devin': re.compile(r"out of (?:acus?|credits)|insufficient (?:acus?|credits)|usage limit reached|quota exceeded",
+                        re.I),
 }
 _TRY_AGAIN = re.compile(r'try again in ([^.\n]*)', re.I)
 _DURATION = re.compile(r'(\d+)\s*(day|hour|hr|minute|min|second|sec)', re.I)
