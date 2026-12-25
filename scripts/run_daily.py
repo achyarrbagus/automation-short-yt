@@ -13,11 +13,13 @@ from zoneinfo import ZoneInfo
 from validate_video import validate
 from add_backsound import mix, TRACK
 import accounts
+import order
 import profiles
 import store
 
 ROOT = Path(__file__).resolve().parent.parent
 ZONE = ZoneInfo('Asia/Jakarta')
+WORKDIR = '/workspace'  # the agent's working directory inside the container
 AGENTS = {
     'codex': ['codex', '--search', 'exec', '--dangerously-bypass-approvals-and-sandbox',
               '--no-subagents', '--skip-git-repo-check', '-C', '/workspace'],
@@ -28,6 +30,8 @@ AGENTS = {
               '--process-model', 'in-process'],
 }
 PROVIDER_AGENTS = {'anthropic': 'claude', 'openai': 'opencode'}  # agent CLI per custom provider API format
+# The agent's own credentials, dropped for a custom provider so they are never sent to its endpoint.
+OWN_CREDENTIALS = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'OPENCODE_CONFIG_CONTENT')
 
 
 def provider_env(name, custom, model):
@@ -45,6 +49,32 @@ def provider_env(name, custom, model):
         'options': {'baseURL': custom['base_url'], 'apiKey': '{env:CUSTOM_PROVIDER_API_KEY}'},
         'models': {m: {'name': m} for m in custom['models']}}}}
     return {'OPENCODE_CONFIG_CONTENT': json.dumps(config), 'CUSTOM_PROVIDER_API_KEY': key}
+
+
+def row_setup(row, env, note):
+    """(agent CLI, model, child environment) for one row of the provider order; env is not changed.
+
+    A custom provider row whose model is no longer listed uses the provider's first model."""
+    env = dict(env)
+    model = row['model']
+    if row['kind'] == 'agent':
+        if row['name'] == 'opencode' and not model:
+            model = env.get('OPENCODE_MODEL', '')
+        return row['name'], model, env
+    name = row['name']
+    custom = store.provider(name)
+    agent = PROVIDER_AGENTS[custom['type']]
+    if model not in custom['models']:
+        first = custom['models'][0]
+        if model:
+            note(f'Model {model} tidak ada lagi di provider {name}, pakai {first}')
+        model = first
+    for key in OWN_CREDENTIALS:
+        env.pop(key, None)
+    env.update(provider_env(name, custom, model))
+    if agent == 'opencode':
+        model = f'custom-{name}/{model}'
+    return agent, model, env
 
 
 def agent_command(agent, model):
@@ -93,27 +123,29 @@ def main():
     parser.add_argument('--public-now', action='store_true', help='Publish validated videos immediately')
     parser.add_argument('--batch', help='Optional batch identifier for an additional run on the same day')
     parser.add_argument('--single', action='store_true', help='Generate one local preview')
-    parser.add_argument('--agent', choices=sorted(AGENTS), default=store.setting('AUTOMATION_AGENT', 'codex'),
-                        help='Production agent (default: AUTOMATION_AGENT setting or codex)')
-    parser.add_argument('--model', help='Model for the agent (default: the agent\'s own default)')
-    parser.add_argument('--provider', help='Custom provider saved in the app; selects the agent for its API format')
+    parser.add_argument('--agent', choices=sorted(AGENTS),
+                        help='Run only this agent (default: the saved provider order, with fallback)')
+    parser.add_argument('--model', help='Model for --agent or --provider (default: the agent\'s own default)')
+    parser.add_argument('--provider', help='Run only this custom provider saved in the app; selects the agent for its '
+                                           'API format')
     parser.add_argument('--request-file', type=Path,
                         help='Text file with the user\'s idea or narration script for this batch')
     args = parser.parse_args()
-    if args.agent not in AGENTS:
-        parser.error(f'Unknown agent {args.agent!r}; choose from {", ".join(sorted(AGENTS))}')
+    if args.model and not (args.agent or args.provider):
+        parser.error('--model perlu --agent atau --provider')
     if args.single and (args.upload or args.public_now or not args.batch):
         parser.error('--single requires a separate --batch and local output')
-    custom = None
+    manual = None  # the one row a manual pick runs; None runs the saved provider order
     if args.provider:
         try:
             custom = store.provider(args.provider)
         except ValueError as error:
             parser.error(str(error))
-        args.agent = PROVIDER_AGENTS[custom['type']]
-        args.model = args.model or custom['models'][0]
-        if args.model not in custom['models']:
+        if args.model and args.model not in custom['models']:
             parser.error(f'Model {args.model!r} is not listed for provider {args.provider}')
+        manual = {'kind': 'provider', 'name': args.provider, 'model': args.model or ''}
+    elif args.agent:
+        manual = {'kind': 'agent', 'name': args.agent, 'model': args.model or ''}
     if args.model and not store.MODEL.match(args.model):
         parser.error('Invalid model name')
     request = args.request_file.read_text(encoding='utf-8').strip() if args.request_file else ''
@@ -157,47 +189,63 @@ USER CONTENT REQUEST from the channel owner; it decides the topic and script:
 If it is a complete narration script, use it as the narration, editing only for factual accuracy, the target length and the opening hook. If it is an idea, topic or outline, research it and write the script from it.{derive} It replaces the default topic choice and the rule against repeating earlier stories, but not the verification, sourcing, safety and output rules above: correct or drop claims that cannot be verified with credible sources and note each change in the story's script folder.'''
     log = out / 'production.log'
     env = store.environ()  # settings saved in the app win over .env
-    model = args.model or (env.get('OPENCODE_MODEL', '') if args.agent == 'opencode' else '')
-    with log.open('w', encoding='utf-8') as f:
-        f.write(f'Agent: {args.agent}\nModel: {model or "default"}\n'
-                + (f'Provider: {args.provider}\n' if custom else '') + f'Profile: {profile["name"]}\n')
-    if custom:
-        # Drop the agent's usual credentials so they are never sent to the custom endpoint.
-        for key in ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'OPENCODE_CONFIG_CONTENT'):
-            env.pop(key, None)
-        env.update(provider_env(args.provider, custom, model))
-        if custom['type'] == 'openai':
-            model = f'custom-{args.provider}/{model}'
     if profile['elevenlabs_voice_id']:
         env['ELEVENLABS_VOICE_ID'] = profile['elevenlabs_voice_id']
+
+    def note(line):
+        with log.open('a', encoding='utf-8') as f:
+            f.write(line + '\n')
 
     def runner(command):
         def run_agent(child_env):
             with log.open('a', encoding='utf-8') as f:
-                return subprocess.run(command + [prompt], cwd='/workspace', stdin=subprocess.DEVNULL,
+                return subprocess.run(command + [prompt], cwd=WORKDIR, stdin=subprocess.DEVNULL,
                                       stdout=f, stderr=subprocess.STDOUT, env=child_env).returncode
         return run_agent
 
-    agent = args.agent
-    if custom or args.agent not in accounts.AGENTS:
-        returncode = runner(agent_command(args.agent, model))(env)
-    else:
-        def note(line):
-            with log.open('a', encoding='utf-8') as f:
-                f.write(line + '\n')
+    # One attempt history for the whole run, so every retry (next account or next provider) starts clean.
+    attempts = []
 
-        attempts = []
+    def prepare(row, row_note):
+        """(agent, model, run) for a row; run() returns the exit code or raises accounts.AllLimited."""
+        agent, model, child_env = row_setup(row, env, row_note)
+        attempt = account_attempt(runner(agent_command(agent, model)), child_env, out, log, note, attempts)
+        if row['kind'] == 'agent' and agent in accounts.AGENTS:
+            return agent, model, lambda: accounts.run_with_fallback(agent, attempt, note)
+        return agent, model, lambda: order.run_single(row, agent, attempt)
 
-        def make_attempt(which):
-            # The attempt history is shared so a later agent in the same run also starts from a clean batch.
-            return account_attempt(runner(agent_command(which, model)), env, out, log, note, attempts)
-
+    if manual:
+        early = []  # notes from the setup, written after the header
+        agent, model, run = prepare(manual, early.append)
+        shown = model.removeprefix(f'custom-{args.provider}/') if args.provider else model
+        log.write_text(f'Agent: {agent}\nModel: {shown or "default"}\n'
+                       + (f'Provider: {args.provider}\n' if args.provider else '')
+                       + f'Profile: {profile["name"]}\n', encoding='utf-8')
+        for line in early:
+            note(line)
         try:
-            returncode = accounts.run_with_fallback(args.agent, make_attempt(args.agent), note)
+            returncode = run()
         except accounts.AllLimited as error:
             raise SystemExit(str(error))
-    if returncode:
-        raise SystemExit(f'Production failed with {agent} (exit {returncode}); see {log}')
+        if returncode:
+            raise SystemExit(f'Production failed with {agent} (exit {returncode}); see {log}')
+    else:
+        rows, used_default = order.load()
+        log.write_text(f'Agent: otomatis\nUrutan: {" → ".join(order.label(r) for r in rows)}\n'
+                       f'Profile: {profile["name"]}\n', encoding='utf-8')
+        if used_default:
+            note('Urutan provider kosong, pakai urutan bawaan')
+
+        def run_row(row):
+            note(f'Provider: {order.label(row)}')
+            return prepare(row, note)[2]()
+
+        try:
+            row, returncode = order.run_order(rows, run_row, note)
+        except accounts.AllLimited as error:
+            raise SystemExit(str(error))
+        if returncode:
+            raise SystemExit(f'Production failed with {order.label(row)} (exit {returncode}); see {log}')
     manifests = [out / f'story-{i}' / 'manifest.json' for i in range(1, 2 if args.single else 4)]
     for manifest in manifests:
         data = validate(manifest)
