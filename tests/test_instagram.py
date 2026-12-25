@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 import urllib.error
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -25,6 +26,35 @@ def page(name, account_id=None, username=None):
     if account_id:
         item['instagram_business_account'] = {'id': account_id, 'username': username}
     return item
+
+
+def http_error(status, body):
+    data = body if isinstance(body, bytes) else json.dumps(body).encode()
+    return urllib.error.HTTPError('https://graph.facebook.com/v24.0/x', status, 'error', {}, io.BytesIO(data))
+
+
+def meta_error(status, body):
+    """The MetaError the real send() raises for this HTTP error response."""
+    with mock.patch.object(instagram.urllib.request, 'urlopen', side_effect=http_error(status, body)):
+        try:
+            instagram.request('POST', 'ig-1/media_publish', {'creation_id': 'c'}, TOKEN)
+        except instagram.MetaError as error:
+            return error
+    raise AssertionError('no MetaError')
+
+
+class Response:
+    def __init__(self, data):
+        self.data = json.dumps(data).encode()
+
+    def read(self):
+        return self.data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
 
 
 class FakeMeta:
@@ -400,6 +430,202 @@ class PublishTest(InstagramTestCase):
         with self.assertRaises(SystemExit):
             self.publish(self.manifest())
         self.assertEqual(self.meta.calls, [])
+
+
+class FixRoundTest(InstagramTestCase):
+    def failed_publish(self, error):
+        self.link()
+        self.patched()
+        manifest = self.manifest()
+        self.meta.statuses = ['FINISHED']
+        self.meta.fail['media_publish'] = error
+        with self.assertRaises(SystemExit):
+            self.publish(manifest)
+        return manifest
+
+    def test_definite_publish_rejection_allows_retry(self):
+        error = meta_error(400, {'error': {'message': 'Media ID is not available', 'code': 9007,
+                                           'error_subcode': 2207027, 'fbtrace_id': 'T1'}})
+        self.assertTrue(error.definite)
+        manifest = self.failed_publish(error)
+        saved = self.state(manifest)
+        self.assertEqual(saved['status'], 'failed')
+        self.assertIn('9007/2207027: Media ID is not available (fbtrace_id T1)', saved['error'])
+        del self.meta.fail['media_publish']
+        self.meta.calls.clear()
+        self.assertEqual(self.publish(manifest)['status'], 'published')
+        self.assertEqual(self.meta.names()[0], 'media')  # a fresh container, then a new publish
+        self.assertIn('media_publish', self.meta.names())
+
+    def test_server_error_on_publish_stays_publishing(self):
+        error = meta_error(500, {'error': {'message': 'Internal error', 'code': 100}})
+        self.assertFalse(error.definite)
+        manifest = self.failed_publish(error)
+        self.assertEqual(self.state(manifest)['status'], 'publishing')
+
+    def test_uncertain_meta_errors(self):
+        for status, body in ((400, {'error': {'message': 'x', 'code': 100, 'is_transient': True}}),
+                             (400, {'error': {'message': 'x', 'code': 1}}),
+                             (400, {'error': {'message': 'x', 'code': 2}}),
+                             (400, {'error': {'message': 'x', 'code': 4}}),
+                             (403, {'error': {'message': 'x', 'code': 32}}),
+                             (502, b'<html>bad gateway</html>')):
+            with self.subTest(status=status, body=body):
+                self.assertFalse(meta_error(status, body).definite)
+        with mock.patch.object(instagram.urllib.request, 'urlopen', side_effect=TimeoutError('timed out')), \
+                self.assertRaises(instagram.MetaError) as raised:
+            instagram.request('GET', 'x', token=TOKEN)
+        self.assertFalse(raised.exception.definite)
+        error = meta_error(400, {'error': {'message': 'Invalid parameter', 'code': 100}})
+        self.assertTrue(error.definite)
+        self.assertEqual(str(error), 'Meta error 100: Invalid parameter')
+
+    def test_rupload_debug_message(self):
+        body = {'debug_info': {'message': f'Bad file_size for token {TOKEN}', 'retriable': False}}
+        video = self.root / 'v.mp4'
+        video.write_bytes(b'\0' * 10)
+        with mock.patch.object(instagram.urllib.request, 'urlopen', side_effect=http_error(400, body)), \
+                self.assertRaises(instagram.MetaError) as raised:
+            instagram.upload_video('container-1', TOKEN, video)
+        self.assertIn('Bad file_size', str(raised.exception))
+        self.assertNotIn(TOKEN, str(raised.exception))
+
+    def test_missing_id(self):
+        self.link()
+        self.patched()
+        self.meta.request = mock.Mock(return_value={})
+        instagram.request.side_effect = self.meta.request
+        manifest = self.manifest()
+        with self.assertRaises(SystemExit) as raised:
+            self.publish(manifest)
+        self.assertIn('Respons Meta tanpa id', str(raised.exception))
+        self.assertEqual(self.state(manifest)['status'], 'failed')
+
+    def test_dry_run_may_repeat(self):
+        self.link()
+        self.patched()
+        manifest = self.manifest()
+        self.publish(manifest, dry_run=True)
+        self.meta.statuses = ['FINISHED']
+        self.assertEqual(self.publish(manifest, dry_run=True)['status'], 'ready')
+        self.assertEqual(self.meta.names().count('media'), 2)
+
+    def test_corrupt_state(self):
+        self.link()
+        self.patched()
+        manifest = self.manifest()
+        manifest.with_name(instagram.STATE_FILE).write_text('{"status": "publ')
+        with self.assertRaises(SystemExit) as raised:
+            self.publish(manifest)
+        self.assertEqual(str(raised.exception), f'File status Instagram rusak; periksa {instagram.STATE_FILE}')
+        self.assertEqual(self.meta.calls, [])
+
+    def test_invalid_redirect_port(self):
+        store.save_settings({'INSTAGRAM_REDIRECT_PORT': 'abc'})
+        with self.assertRaises(ValueError) as raised:
+            instagram.redirect_uri()
+        self.assertIn('INSTAGRAM_REDIRECT_PORT', str(raised.exception))
+        store.save_settings({'INSTAGRAM_REDIRECT_PORT': '4000'})
+        self.assertEqual(instagram.redirect_uri(), 'http://localhost:4000/callback/')
+
+    def test_config_id_replaces_scope(self):
+        store.save_settings({'INSTAGRAM_CONFIG_ID': 'cfg-42'})
+        mocks = self.patched()
+        self.login()
+        url = mocks['receive_code'].call_args.args[0]
+        query = instagram.urllib.parse.parse_qs(instagram.urllib.parse.urlparse(url).query)
+        self.assertEqual(query['config_id'], ['cfg-42'])
+        self.assertNotIn('scope', query)
+        self.assertIn('me/permissions', self.meta.names())  # the scope check still runs
+
+    def test_config_id_login_without_publish_permission(self):
+        store.save_settings({'INSTAGRAM_CONFIG_ID': 'cfg-42'})
+        self.meta.permissions = [{'permission': 'instagram_basic', 'status': 'granted'}]
+        self.patched()
+        with self.assertRaises(SystemExit):
+            self.login()
+        self.assertFalse(instagram.token_path(profiles.load('p')).exists())
+
+    def test_scope_from_token_response(self):
+        self.patched()
+        real = self.meta.request
+
+        def with_scope(method, path, params=None, token=None):
+            result = real(method, path, params, token)
+            return {**result, 'scope': 'instagram_basic'} if path == 'oauth/access_token' and 'code' in params else result
+        instagram.request.side_effect = with_scope
+        with self.assertRaises(SystemExit):
+            self.login()
+        self.assertNotIn('me/permissions', self.meta.names())
+        self.assertFalse(instagram.token_path(profiles.load('p')).exists())
+
+
+class WireTest(InstagramTestCase):
+    """Only urlopen is mocked: the real Request objects sent to Meta are inspected."""
+
+    def fake_urlopen(self, req, timeout=None):
+        self.sent.append(req)
+        url = urllib.parse.urlparse(req.full_url)
+        query = urllib.parse.parse_qs(url.query)
+        path = url.path.removeprefix('/v24.0/')
+        if url.netloc == 'rupload.facebook.com':
+            return Response({'success': True})
+        if path == 'oauth/access_token':
+            return Response({'access_token': 'SHORT-TOKEN'} if 'code' in query else
+                            {'access_token': TOKEN, 'token_type': 'bearer', 'expires_in': 5184000})
+        routes = {'me/permissions': {'data': [PUBLISH_SCOPE]},
+                  'me/accounts': {'data': [page('One', 'ig-1', 'one')]},
+                  'ig-1/media': {'id': 'container-1'},
+                  'container-1': {'status_code': 'FINISHED'},
+                  'ig-1/media_publish': {'id': 'media-1'},
+                  'media-1': {'permalink': 'https://www.instagram.com/reel/abc/'}}
+        return Response(routes[path])
+
+    def test_requests_on_the_wire(self):
+        self.sent = []
+        manifest = self.manifest(size=1234)
+        with mock.patch.object(instagram.urllib.request, 'urlopen', side_effect=self.fake_urlopen), \
+                mock.patch.object(instagram, 'receive_code', return_value='auth-code'), \
+                mock.patch.object(instagram, 'validate', lambda m: json.loads(Path(m).read_text())), \
+                mock.patch('sys.stdout', new_callable=io.StringIO) as out:
+            instagram.authorize(profiles.load('p'))
+            instagram.publish(profiles.load('p'), manifest)
+        self.assertNotIn(TOKEN, out.getvalue())
+        self.assertNotIn('SHORT-TOKEN', out.getvalue())
+        self.assertNotIn('app-secret', out.getvalue())
+        self.assertEqual(self.state(manifest)['status'], 'published')
+
+        def params(req):
+            raw = req.data if req.get_method() == 'POST' else urllib.parse.urlparse(req.full_url).query
+            return {k: v[0] for k, v in urllib.parse.parse_qs(raw.decode() if isinstance(raw, bytes) else raw).items()}
+
+        for req in self.sent:
+            if req.get_method() == 'GET':
+                self.assertIsNone(req.data)
+            elif 'rupload' not in req.full_url:
+                self.assertEqual(urllib.parse.urlparse(req.full_url).query, '')  # POST: token only in the body
+                self.assertNotIn(TOKEN, req.full_url)
+        exchange = [params(r) for r in self.sent if r.full_url.startswith(instagram.API + '/oauth/access_token')]
+        self.assertEqual(exchange[0], {'client_id': 'app-id', 'client_secret': 'app-secret',
+                                       'redirect_uri': 'http://localhost:3456/callback/', 'code': 'auth-code'})
+        self.assertEqual(exchange[1], {'grant_type': 'fb_exchange_token', 'client_id': 'app-id',
+                                       'client_secret': 'app-secret', 'fb_exchange_token': 'SHORT-TOKEN'})
+        media = next(r for r in self.sent if r.full_url == instagram.API + '/ig-1/media')
+        self.assertEqual(media.get_method(), 'POST')
+        self.assertEqual(params(media), {'media_type': 'REELS', 'upload_type': 'resumable', 'access_token': TOKEN,
+                                         'caption': 'Judul\n\nDeskripsi https://a.example https://b.example'})
+        upload = next(r for r in self.sent if 'rupload' in r.full_url)
+        self.assertEqual(upload.full_url, 'https://rupload.facebook.com/ig-api-upload/v24.0/container-1')
+        self.assertEqual(upload.get_method(), 'POST')
+        headers = {k.lower(): v for k, v in upload.header_items()}
+        self.assertEqual(headers['authorization'], 'OAuth ' + TOKEN)
+        self.assertEqual(headers['offset'], '0')
+        self.assertEqual(headers['file_size'], '1234')
+        self.assertNotIn(TOKEN, upload.full_url)
+        publish = next(r for r in self.sent if r.full_url.endswith('/ig-1/media_publish'))
+        self.assertEqual(params(publish), {'creation_id': 'container-1', 'access_token': TOKEN})
+        status = next(r for r in self.sent if '/container-1?' in r.full_url)
+        self.assertEqual(params(status)['fields'], 'status_code,status')
 
 
 if __name__ == '__main__':

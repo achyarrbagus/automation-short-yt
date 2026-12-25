@@ -22,6 +22,7 @@ SETTINGS = {
     'INSTAGRAM_APP_ID': ('Meta app ID (Instagram)', False),
     'INSTAGRAM_APP_SECRET': ('Meta app secret (Instagram)', True),
     'INSTAGRAM_REDIRECT_PORT': ('Port callback login Instagram (default 3456)', False),
+    'INSTAGRAM_CONFIG_ID': ('Configuration ID Facebook Login for Business (opsional)', False),
     'ELEVENLABS_API_KEY': ('ElevenLabs API key', True),
     'ELEVENLABS_VOICE_ID': ('ElevenLabs voice ID default', False),
     'ELEVENLABS_MODEL_ID': ('ElevenLabs model ID', False),

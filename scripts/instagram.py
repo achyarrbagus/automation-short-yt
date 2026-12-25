@@ -45,10 +45,18 @@ POLL_INTERVAL = 5
 POLL_LIMIT = 600
 UNCERTAIN = 'Status publikasi tidak pasti; periksa akun Instagram sebelum mencoba lagi'
 SECRET_PARAMS = ('access_token', 'client_secret', 'fb_exchange_token', 'code')
+GENERIC_CODES = (1, 2, 4, 17, 32)  # unknown, temporarily unavailable, rate limits: the call may have run
 
 
 class MetaError(RuntimeError):
-    """A Meta API or network failure; the message is already free of tokens."""
+    """A Meta API or network failure; the message is already free of tokens.
+
+    definite: Meta answered with a clear rejection, so the call did not take effect.
+    """
+
+    def __init__(self, message, definite=False):
+        super().__init__(message)
+        self.definite = definite
 
 
 def env(key, default=''):
@@ -66,7 +74,10 @@ def app():
 
 
 def redirect_uri():
-    return f'http://localhost:{int(env("INSTAGRAM_REDIRECT_PORT", "3456"))}/callback/'
+    port = env('INSTAGRAM_REDIRECT_PORT', '3456')
+    if not port.isdigit() or not 0 < int(port) < 65536:
+        raise ValueError(f'INSTAGRAM_REDIRECT_PORT harus nomor port 1-65535, bukan {port!r}')
+    return f'http://localhost:{int(port)}/callback/'
 
 
 def token_path(profile):
@@ -82,29 +93,47 @@ def redact(text, *hidden):
 
 
 def send(req, hidden, timeout=60):
-    """Open req and return its JSON; Meta's error message is passed through without secrets."""
+    """Open req and return its JSON; Meta's error message is passed through without secrets.
+
+    MetaError.definite is True only when Meta clearly rejected the call: an HTTP 4xx with a JSON error that is not
+    transient and not one of the generic codes (1, 2, 4, 17, 32). No response, a timeout, a 5xx or a transient error
+    may hide a call that succeeded.
+    """
+    status = 200
     try:
         with urllib.request.urlopen(req, timeout=timeout) as response:
             result = json.loads(response.read() or b'{}')
     except urllib.error.HTTPError as error:
+        status = error.code
         try:
             result = json.loads(error.read() or b'{}')
         except json.JSONDecodeError:
-            raise MetaError(f'Meta HTTP {error.code}') from None
+            raise MetaError(f'Meta HTTP {status}') from None
         finally:
             error.close()
-        if not isinstance(result.get('error'), dict):
-            raise MetaError(f'Meta HTTP {error.code}') from None
+        debug = result.get('debug_info') if isinstance(result, dict) else None
+        if isinstance(debug, dict) and debug.get('message') and not isinstance(result.get('error'), dict):
+            raise MetaError(redact(f'Meta HTTP {status}: {debug["message"]}', *hidden)) from None
+        if not isinstance(result, dict) or not isinstance(result.get('error'), dict):
+            raise MetaError(f'Meta HTTP {status}') from None
     except (urllib.error.URLError, OSError) as error:
         raise MetaError(redact(f'Koneksi ke Meta gagal: {error}', *hidden)) from None
     err = result.get('error')
     if isinstance(err, dict):
         code = err.get('code')
-        if err.get('error_subcode'):
-            code = f'{code}/{err["error_subcode"]}'
-        raise MetaError(redact(f'Meta error {code}: {err.get("message")} (fbtrace_id {err.get("fbtrace_id")})',
-                               *hidden))
+        label = f'{code}/{err["error_subcode"]}' if err.get('error_subcode') else code
+        message = f'Meta error {label}: {err.get("message")}'
+        if err.get('fbtrace_id'):
+            message += f' (fbtrace_id {err["fbtrace_id"]})'
+        definite = 400 <= status < 500 and not err.get('is_transient') and code not in GENERIC_CODES
+        raise MetaError(redact(message, *hidden), definite=definite)
     return result
+
+
+def need_id(result):
+    if not result.get('id'):
+        raise MetaError('Respons Meta tanpa id')
+    return result['id']
 
 
 def request(method, path, params=None, token=None):
@@ -231,13 +260,20 @@ def authorize(profile):
     app_id, secret = app()
     state = secrets.token_urlsafe(24)
     uri = redirect_uri()
-    url = DIALOG + '?' + urllib.parse.urlencode({'client_id': app_id, 'redirect_uri': uri, 'state': state,
-                                                 'scope': SCOPES, 'response_type': 'code'})
+    query = {'client_id': app_id, 'redirect_uri': uri, 'state': state, 'response_type': 'code'}
+    # Facebook Login for Business: a login configuration holds the permissions instead of scope.
+    config_id = env('INSTAGRAM_CONFIG_ID')
+    query.update({'config_id': config_id} if config_id else {'scope': SCOPES})
+    url = DIALOG + '?' + urllib.parse.urlencode(query)
     code = receive_code(url, uri, state)
-    short = request('GET', 'oauth/access_token', {'client_id': app_id, 'client_secret': secret,
-                                                  'redirect_uri': uri, 'code': code})['access_token']
-    granted = {p.get('permission') for p in request('GET', 'me/permissions', token=short).get('data', [])
-               if p.get('status') == 'granted'}
+    exchanged = request('GET', 'oauth/access_token', {'client_id': app_id, 'client_secret': secret,
+                                                      'redirect_uri': uri, 'code': code})
+    short = exchanged['access_token']
+    if exchanged.get('scope'):
+        granted = {s.strip() for s in str(exchanged['scope']).split(',')}
+    else:
+        granted = {p.get('permission') for p in request('GET', 'me/permissions', token=short).get('data', [])
+                   if p.get('status') == 'granted'}
     if 'instagram_content_publish' not in granted:
         raise SystemExit('Izin instagram_content_publish tidak diberikan; token tidak disimpan.')
     found = discover(short)
@@ -283,7 +319,15 @@ def caption(data, limit=CAPTION_LIMIT):
 
 
 def read_state(path):
-    return json.loads(path.read_text(encoding='utf-8')) if path.exists() else None
+    if not path.exists():
+        return None
+    try:
+        state = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        state = None
+    if not isinstance(state, dict):
+        raise SystemExit(f'File status Instagram rusak; periksa {path.name}')
+    return state
 
 
 def write_state(path, record):
@@ -350,7 +394,8 @@ def publish(profile, manifest, caption_text=None, dry_run=False):
         raise SystemExit(f'Caption lebih dari {CAPTION_LIMIT} karakter')
     path = manifest.with_name(TEST_STATE_FILE if dry_run else STATE_FILE)
     with video_lock(manifest):
-        current = read_state(path)
+        # A dry run never publishes, so it may always replace its own test state.
+        current = None if dry_run else read_state(path)
         if current and current.get('status') == 'publishing' and not current.get('media_id'):
             return recover(profile, path, current)
         if current and current.get('status') != 'failed':
@@ -366,8 +411,8 @@ def publish(profile, manifest, caption_text=None, dry_run=False):
 
         step()
         try:
-            container_id = request('POST', f'{linked["account_id"]}/media', {
-                'media_type': 'REELS', 'upload_type': 'resumable', 'caption': text}, token)['id']
+            container_id = need_id(request('POST', f'{linked["account_id"]}/media', {
+                'media_type': 'REELS', 'upload_type': 'resumable', 'caption': text}, token))
             step(status='uploading', container_id=container_id)
             upload_video(container_id, token, video)
             step(status='processing')
@@ -382,11 +427,14 @@ def publish(profile, manifest, caption_text=None, dry_run=False):
             return record
         step(status='publishing')
         try:
-            media_id = request('POST', f'{linked["account_id"]}/media_publish', {'creation_id': container_id},
-                               token)['id']
+            media_id = need_id(request('POST', f'{linked["account_id"]}/media_publish',
+                                       {'creation_id': container_id}, token))
         except Exception as error:
             message = redact(str(error) or type(error).__name__, token)
-            step(error=message)
+            if isinstance(error, MetaError) and error.definite:
+                step(status='failed', error=message)  # Meta refused it, so nothing was published; retry is safe
+                raise SystemExit(f'Publikasi Instagram ditolak: {message}') from None
+            step(error=message)  # the Reel may be live; recovery decides on the next run
             raise SystemExit(f'{UNCERTAIN} ({message})') from None
         step(status='published', media_id=media_id)
         try:
@@ -415,7 +463,7 @@ def main():
         else:
             text = args.caption_file.read_text(encoding='utf-8') if args.caption_file else None
             publish(profile, args.manifest.resolve(), text, args.dry_run)
-    except MetaError as error:
+    except (MetaError, ValueError) as error:
         raise SystemExit(str(error)) from None
 
 
