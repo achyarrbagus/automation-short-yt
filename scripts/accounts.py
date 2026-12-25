@@ -6,10 +6,13 @@ credentials/agents/codex/<name>/, used as CODEX_HOME. Claude accounts hold an OA
 'env' account stands for the token or API key already in the environment and always comes last.
 Limits are stored apart from the accounts so the implicit account can be limited too.
 """
+import argparse
 import json
 import os
 import re
 import shutil
+import subprocess
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -272,3 +275,42 @@ def run_with_fallback(agent, attempt, note, now=lambda: datetime.now(ZONE)):
     reset = earliest_reset(agent, now())
     raise AllLimited(f'Semua akun {agent} kena limit'
                      + (f'; paling cepat reset {reset.astimezone(ZONE).strftime("%H:%M")}' if reset else ''))
+
+
+def login_codex(name, label='', codex='codex'):
+    """Device login for a new Codex account; the codex output (URL and code) goes to our stdout for the UI job log."""
+    home = codex_home(name)
+    with store.connect() as con:
+        if con.execute('SELECT 1 FROM accounts WHERE agent = ? AND name = ?', ('codex', name)).fetchone():
+            raise ValueError('Akun sudah ada')
+    shutil.rmtree(home, ignore_errors=True)  # leftovers of a crashed login
+    home.mkdir(parents=True)
+    sys.stdout.flush()
+    try:
+        code = subprocess.run([codex, 'login', '--device-auth'], env={**os.environ, 'CODEX_HOME': str(home)}).returncode
+        if code == 0 and (home / 'auth.json').is_file():
+            save_account('codex', name, label)
+            return 0
+    except BaseException:
+        shutil.rmtree(home, ignore_errors=True)
+        raise
+    shutil.rmtree(home, ignore_errors=True)
+    return code or 1
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest='command', required=True)
+    login = sub.add_parser('login-codex', help='sign in a new Codex account with device auth')
+    login.add_argument('--name', required=True)
+    login.add_argument('--label', default='')
+    args = p.parse_args()
+    try:
+        return login_codex(args.name, args.label)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -208,5 +208,41 @@ class FallbackTest(AccountsTestCase):
         self.assertEqual(calls[0][0], 'b')
 
 
+class LoginTest(AccountsTestCase):
+    def fake(self, body):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'codex'
+        path.write_text('#!/bin/sh\n' + body)
+        path.chmod(0o755)
+        return str(path)
+
+    def names(self):
+        return [a['name'] for a in accounts.list_accounts('codex')]
+
+    def test_login_success(self):
+        fake = self.fake('echo "Open https://auth.openai.com/codex/device and enter ABCD-12345"\n'
+                         'echo \'{}\' > "$CODEX_HOME/auth.json"\n')
+        self.assertEqual(accounts.login_codex('main', 'Utama', codex=fake), 0)
+        self.assertEqual(self.names(), ['main'])
+
+    def test_login_failure_cleans_up(self):
+        self.assertNotEqual(accounts.login_codex('main', codex=self.fake('exit 1\n')), 0)
+        self.assertFalse(accounts.codex_home('main').exists())
+        self.assertEqual(self.names(), [])
+        ok = self.fake('echo \'{}\' > "$CODEX_HOME/auth.json"\n')
+        self.assertEqual(accounts.login_codex('main', codex=ok), 0)
+        self.assertEqual(self.names(), ['main'])
+
+    def test_login_exit0_without_auth_file(self):
+        self.assertNotEqual(accounts.login_codex('main', codex=self.fake('exit 0\n')), 0)
+        self.assertFalse(accounts.codex_home('main').exists())
+        self.assertEqual(self.names(), [])
+
+    def test_login_existing_name(self):
+        ok = self.fake('echo \'{}\' > "$CODEX_HOME/auth.json"\n')
+        accounts.login_codex('main', codex=ok)
+        with self.assertRaises(ValueError):
+            accounts.login_codex('main', codex=ok)
+
+
 if __name__ == '__main__':
     unittest.main()
