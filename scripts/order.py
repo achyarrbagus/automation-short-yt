@@ -53,6 +53,8 @@ def load():
         saved = json.loads(text)
     except ValueError:
         saved = []
+    if not isinstance(saved, list):  # hand-edited or corrupt value: as if nothing were saved
+        return default_order(), False
     known = store.providers()
     rows = [{'kind': r['kind'], 'name': r['name'], 'model': r.get('model') or ''}
             for r in saved if isinstance(r, dict) and
@@ -103,7 +105,7 @@ def limit_key(row):
     if row['name'] == 'opencode':
         return 'opencode', 'default'
     if row['name'] == 'codex' and not accounts.list_accounts('codex'):
-        return 'codex', 'host'
+        return 'codex', accounts.HOST_ACCOUNT
     return None
 
 
@@ -216,7 +218,7 @@ def run_order(rows, run_row, note, now=lambda: datetime.now(ZONE)):
             limited_from = row
     times = [until for row in rows if (until := _state(row, now())[2])]
     if times:
-        raise AllLimited(f'Semua provider kena limit; paling cepat reset {min(times).astimezone(ZONE).strftime("%H:%M")}')
+        raise AllLimited(f'Semua provider kena limit; paling cepat reset {accounts._clock(min(times), now())}')
     raise AllLimited('Tidak ada provider yang bisa dipakai')
 
 

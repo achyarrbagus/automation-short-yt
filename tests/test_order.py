@@ -100,6 +100,14 @@ class StorageTest(OrderTestCase):
         self.assertEqual(order.load(), ([row('codex'), row('devin')], True))
         self.assertIs(order.describe(self.now)['default'], True)
 
+    def test_saved_not_a_list_is_nothing_saved(self):
+        for text in ('5', 'null', '{"kind": "agent"}', '"codex"'):
+            with self.subTest(text=text):
+                with store.connect(write=True) as con:
+                    con.execute('INSERT INTO settings (key, value) VALUES (?, ?) '
+                                'ON CONFLICT(key) DO UPDATE SET value = excluded.value', (order.KEY, text))
+                self.assertEqual(order.load(), ([row('codex'), row('devin')], False))
+
     def test_label(self):
         self.assertEqual(order.label(row('claude', model='opus')), 'claude (opus)')
         self.assertEqual(order.label(row('gw', 'provider')), 'gw (default)')
@@ -270,6 +278,13 @@ class RunOrderTest(OrderTestCase):
         with self.assertRaises(accounts.AllLimited) as caught:
             order.run_order(rows, lambda r: gw_limited(), lambda line: None, now=lambda: self.now)
         self.assertEqual(str(caught.exception), 'Semua provider kena limit; paling cepat reset 11:00')
+
+    def test_all_limited_message_other_day(self):
+        rows = [row('opencode')]
+        self.mark_own(rows[0], 20)  # 06:00 tomorrow
+        with self.assertRaises(accounts.AllLimited) as caught:
+            order.run_order(rows, lambda r: 0, lambda line: None, now=lambda: self.now)
+        self.assertEqual(str(caught.exception), 'Semua provider kena limit; paling cepat reset 26 Des 06:00')
 
 
 if __name__ == '__main__':

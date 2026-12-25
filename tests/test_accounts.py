@@ -68,6 +68,15 @@ class StorageTest(AccountsTestCase):
         with self.assertRaises(ValueError):
             accounts.save_account('claude', 'env', token='t' * 10)
 
+    def test_host_reserved_for_codex(self):
+        for call in (lambda: accounts.save_account('codex', 'host'), lambda: accounts.login_codex('host', codex='false')):
+            with self.subTest(), self.assertRaises(ValueError) as caught:
+                call()
+            self.assertEqual(str(caught.exception), 'Nama "host" dipakai untuk login Codex bawaan')
+        self.assertFalse((accounts.CODEX_DIR / 'host').exists())
+        accounts.save_account('claude', 'host', token='t' * 10)  # only Codex reserves it
+        self.assertEqual(self.names(), ['host'])
+
     def test_delete_clears_limit(self):
         accounts.save_account('claude', 'a', token='tok-aaaaaaaa')
         accounts.mark_limited('claude', 'a', self.now + timedelta(hours=1), 'x')

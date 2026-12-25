@@ -29,6 +29,7 @@ import store
 ROOT = store.ROOT
 AGENTS = ('codex', 'claude', 'devin')
 ENV_ACCOUNT = 'env'
+HOST_ACCOUNT = 'host'  # limit-mark name of a Codex run without saved accounts (the host login)
 CODEX_DIR = ROOT / 'credentials' / 'agents' / 'codex'
 DEVIN_DIR = ROOT / 'credentials' / 'agents' / 'devin'  # used as XDG_DATA_HOME
 ZONE = ZoneInfo(os.environ.get('AUTOMATION_TIMEZONE', 'Asia/Jakarta'))
@@ -45,11 +46,14 @@ def _check_agent(agent):
         raise ValueError(f'Agent tidak dikenal: {agent}')
 
 
-def _check_name(name):
+def _check_name(name, agent=None):
+    """Valid account name; with agent, also not reserved for that agent (for new accounts)."""
     if not store.NAME.match(name or ''):
         raise ValueError('Nama akun: huruf kecil, angka dan tanda hubung')
     if name == ENV_ACCOUNT:
         raise ValueError(f'Nama "{ENV_ACCOUNT}" dipakai akun dari .env')
+    if agent == 'codex' and name == HOST_ACCOUNT:
+        raise ValueError(f'Nama "{HOST_ACCOUNT}" dipakai untuk login Codex bawaan')
 
 
 def codex_home(name):
@@ -99,7 +103,7 @@ def list_accounts(agent, now=None):
 def save_account(agent, name, label='', token=''):
     """Create or update a saved account; new ones go last. An empty token keeps the saved one."""
     _check_agent(agent)
-    _check_name(name)
+    _check_name(name, agent)
     label = (label or '').strip()[:60]
     token = (token or '').strip()
     if agent == 'codex' and not (codex_home(name) / 'auth.json').is_file():
@@ -306,7 +310,7 @@ def run_with_fallback(agent, attempt, note, now=lambda: datetime.now(ZONE)):
         code, output = attempt(None, {})
         if code and (until := detect_limit(agent, output, now())):
             if agent == 'codex':
-                mark_limited('codex', 'host', until, _limit_line(agent, output))
+                mark_limited('codex', HOST_ACCOUNT, until, _limit_line(agent, output))
             raise AllLimited(f'Semua akun {agent} kena limit; paling cepat reset '
                              f'{until.astimezone(ZONE).strftime("%H:%M")}')
         return code
@@ -330,6 +334,7 @@ def run_with_fallback(agent, attempt, note, now=lambda: datetime.now(ZONE)):
 
 def login_codex(name, label='', codex='codex'):
     """Device login for a new Codex account; the codex output (URL and code) goes to our stdout for the UI job log."""
+    _check_name(name, 'codex')
     home = codex_home(name)
     with store.connect() as con:
         if con.execute('SELECT 1 FROM accounts WHERE agent = ? AND name = ?', ('codex', name)).fetchone():
