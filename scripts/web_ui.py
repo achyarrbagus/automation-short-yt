@@ -40,6 +40,7 @@ import profiles  # noqa: E402
 import store  # noqa: E402
 import accounts  # noqa: E402
 import order  # noqa: E402
+import instagram  # noqa: E402
 import tiktok  # noqa: E402
 import scheduler as daily  # noqa: E402
 
@@ -212,10 +213,13 @@ def story_info(story):
     has_video = video.is_file() and video.suffix.lower() == '.mp4'
     poster = next((p for p in (story / 'poster.jpg', story / 'review.jpg') if p.exists()), None)
     uploads = {}
-    for name in ('upload-state.json', 'private-test-state.json', tiktok.STATE_FILE):
+    for name in ('upload-state.json', 'private-test-state.json', tiktok.STATE_FILE, instagram.STATE_FILE,
+                 instagram.TEST_STATE_FILE):
         state = read_json(story / name) if (story / name).exists() else None
-        if state:
+        if isinstance(state, dict):
             uploads[name] = state
+        elif name == instagram.STATE_FILE and (story / name).exists():
+            uploads[name] = {'status': 'unreadable'}  # never offer a new publish over a state nobody can read
     info.update({
         'title': data.get('title'),
         'manifest': rel(manifest),
@@ -227,8 +231,10 @@ def story_info(story):
         'valid': validation(manifest) if has_video else 'video tidak ada di folder ini',
         'uploads': uploads,
         'caption': tiktok.caption(data) if data.get('title') and data.get('description') else '',
-        'uploading': bool(running_job(lambda j: j['kind'] == 'upload' and j.get('manifest') == rel(manifest))),
+        'ig_caption': instagram.caption(data) if data.get('title') and data.get('description') else '',
     })
+    job = running_job(lambda j: j['kind'] == 'upload' and j.get('manifest') == rel(manifest))
+    info.update({'uploading': bool(job), 'uploading_mode': job.get('mode') if job else None})
     return info
 
 
@@ -344,6 +350,7 @@ def uploads_log(profile):
 
 _models = {}  # agent -> (time, list)
 _models_lock = threading.Lock()
+_instagram_lock = threading.Lock()  # one caption-file write + job start at a time
 
 
 def list_models(agent):
@@ -461,9 +468,9 @@ def generate(profile, agent, count, request='', model=''):
                      batch_dir=rel(batch_dir), profile=profile['name'])
 
 
-def upload(profile, manifest_rel, mode):
+def upload(profile, manifest_rel, mode, caption=None):
     flags = {'private': ['--private-test'], 'schedule': [], 'public': ['--public-now']}
-    if mode not in flags and mode != 'tiktok':
+    if mode not in flags and mode not in ('tiktok', 'instagram', 'instagram-test', 'instagram-check'):
         raise ValueError('Mode upload tidak valid')
     manifest = inside_outputs(manifest_rel)
     if manifest.name != 'manifest.json' or not manifest.is_file():
@@ -472,6 +479,10 @@ def upload(profile, manifest_rel, mode):
         raise ValueError(f'Video ini bukan milik profile {profile["label"]}')
     if mode == 'tiktok':
         return upload_tiktok(profile, manifest, manifest_rel)
+    if mode == 'instagram-check':
+        return check_instagram(profile, manifest, manifest_rel)
+    if mode in ('instagram', 'instagram-test'):
+        return upload_instagram(profile, manifest, manifest_rel, caption, mode == 'instagram-test')
     if not profile['channel_id'] or not profile['token'].exists():
         raise ValueError(f'Profile {profile["label"]} belum diotorisasi; jalankan youtube_auth.py --profile {profile["name"]}')
     if any(part.startswith('archive-') for part in Path(manifest_rel).parts):
@@ -510,6 +521,122 @@ def upload_tiktok(profile, manifest, manifest_rel):
     command = [sys.executable, '-u', 'scripts/tiktok.py', 'upload', '--profile', profile['name'], manifest_rel]
     return start_job('upload', command, manifest.with_name('ui-tiktok.log'), manifest=manifest_rel, mode='tiktok',
                      profile=profile['name'])
+
+
+def instagram_linked(profile):
+    return bool((profile.get('instagram') or {}).get('account_id')) and instagram.token_info(profile) is not None
+
+
+def instagram_info(profile):
+    """Instagram card data; token_info gives only the expiry, never the token."""
+    linked = profile.get('instagram') or {}
+    token = instagram.token_info(profile) if instagram.token_path(profile).exists() else None
+    return {'linked': instagram_linked(profile), 'username': linked.get('username') or '',
+            'candidates': [{k: str(c.get(k) or '') for k in ('account_id', 'username', 'page')}
+                           for c in linked.get('candidates') or []] if not linked.get('account_id') else [],
+            'expires_at': token['expires_at'] if token else None, 'expires_soon': bool(token and token['expires_soon']),
+            'expired': bool(token and token['expired']), 'auth': auth_status(profile['name'], 'instagram')}
+
+
+def upload_instagram(profile, manifest, manifest_rel, caption, test):
+    if not instagram_linked(profile):
+        raise ValueError(f'Instagram {profile["label"]} belum login atau akun belum dipilih')
+    info = instagram.token_info(profile)
+    if not info or info['expired']:
+        raise ValueError('Token Instagram sudah kedaluwarsa; login ulang')
+    if any(part.startswith('archive-') for part in Path(manifest_rel).parts):
+        raise ValueError('Video arsip tidak bisa diunggah dari sini')
+    state = manifest.with_name(instagram.STATE_FILE)
+    if not test and state.exists():
+        status = instagram_state(state).get('status')
+        if status != 'failed':
+            raise ValueError(f'Status Instagram video ini sudah ada ({status or "tidak terbaca"}); periksa dulu')
+    if caption is not None:
+        caption = str(caption)
+        if not caption.strip():
+            raise ValueError('Caption Instagram kosong')
+        if len(caption) > instagram.CAPTION_LIMIT:
+            raise ValueError(f'Caption Instagram lebih dari {instagram.CAPTION_LIMIT} karakter')
+    # Held from the running-job check to job start so two requests cannot swap captions.
+    with _instagram_lock:
+        if running_job(lambda j: j['kind'] == 'upload' and j.get('manifest') == manifest_rel):
+            raise ValueError('Upload video ini sedang berjalan')
+        return _start_instagram(profile, manifest, manifest_rel, caption, test)
+
+
+def _start_instagram(profile, manifest, manifest_rel, caption, test):
+    command = [sys.executable, '-u', 'scripts/instagram.py', 'publish', '--profile', profile['name']]
+    command += ['--dry-run'] if test else []
+    if caption is not None:
+        # A file keeps the caption out of the process list.
+        caption_file = manifest.with_name('instagram-caption.txt')
+        caption_file.write_text(caption, encoding='utf-8')
+        command += ['--caption-file', rel(caption_file)]
+    command.append(manifest_rel)
+    mode = 'instagram-test' if test else 'instagram'
+    return start_job('upload', command, manifest.with_name('ui-instagram.log'), manifest=manifest_rel, mode=mode,
+                     profile=profile['name'])
+
+
+def instagram_state(path):
+    """The publish state as a dict; anything unreadable or not an object is {} (never 'failed')."""
+    state = read_json(path)
+    return state if isinstance(state, dict) else {}
+
+
+def uncertain_instagram(state):
+    """The publish response was lost: the Reel may be live, only the container status can tell."""
+    return state.get('status') == 'publishing' and not state.get('media_id') and bool(state.get('container_id'))
+
+
+def check_instagram(profile, manifest, manifest_rel):
+    """Run publish --check: reads the container status only and never calls media_publish."""
+    if not instagram_linked(profile):
+        raise ValueError(f'Instagram {profile["label"]} belum login atau akun belum dipilih')
+    info = instagram.token_info(profile)
+    if not info or info['expired']:
+        raise ValueError('Token Instagram sudah kedaluwarsa; login ulang')
+    if any(part.startswith('archive-') for part in Path(manifest_rel).parts):
+        raise ValueError('Video arsip tidak bisa diperiksa dari sini')
+    if not uncertain_instagram(instagram_state(manifest.with_name(instagram.STATE_FILE))):
+        raise ValueError('Status Instagram video ini tidak perlu diperiksa')
+    if running_job(lambda j: j['kind'] == 'upload' and j.get('manifest') == manifest_rel):
+        raise ValueError('Upload video ini sedang berjalan')
+    command = [sys.executable, '-u', 'scripts/instagram.py', 'publish', '--profile', profile['name'], '--check',
+               manifest_rel]
+    return start_job('upload', command, manifest.with_name('ui-instagram.log'), manifest=manifest_rel,
+                     mode='instagram-check', profile=profile['name'])
+
+
+def clear_instagram_state(profile, manifest_rel):
+    """Set aside a stuck or failed publish state after the owner checked Instagram; never a published one.
+
+    The state is renamed to a timestamped backup, so the container ID stays available for a later check."""
+    manifest = inside_outputs(manifest_rel)
+    if manifest.name != 'manifest.json' or not manifest.is_file():
+        raise ValueError('Manifest tidak ditemukan')
+    if profiles.owner(manifest) != profile['name']:
+        raise ValueError(f'Video ini bukan milik profile {profile["label"]}')
+    if any(part.startswith('archive-') for part in Path(manifest_rel).parts):
+        raise ValueError('Video arsip tidak bisa diubah dari sini')
+    state = manifest.with_name(instagram.STATE_FILE)
+    if not state.exists():
+        raise ValueError('Tidak ada status Instagram untuk video ini')
+    if running_job(lambda j: j['kind'] == 'upload' and j.get('manifest') == manifest_rel):
+        raise ValueError('Upload video ini sedang berjalan')
+    try:
+        with instagram.video_lock(manifest):
+            if instagram_state(state).get('status') == 'published':
+                raise ValueError('Reel ini sudah tayang; statusnya tidak bisa dihapus')
+            stamp = dt.datetime.now(ZONE).strftime('%Y%m%d-%H%M%S')
+            backup = state.with_name(f'instagram-upload-state.cleared-{stamp}.json')
+            n = 1
+            while backup.exists():
+                n += 1
+                backup = state.with_name(f'instagram-upload-state.cleared-{stamp}-{n}.json')
+            state.rename(backup)
+    except SystemExit as error:  # the lock is held by a running publish
+        raise ValueError(str(error)) from None
 
 
 def set_auto(profile, on):
@@ -570,7 +697,8 @@ def save_order(rows):
 
 def delete_profile(profile):
     # Only a profile that never authorized and never produced anything; others are edited by hand.
-    if profile['channel_id'] or profile['token'].exists() or tiktok_linked(profile):
+    if profile['channel_id'] or profile['token'].exists() or tiktok_linked(profile) or \
+            instagram.token_path(profile).exists():
         raise ValueError('Channel yang sudah login tidak bisa dihapus dari UI')
     if profile['outputs'].exists() and any(profile['outputs'].iterdir()):
         raise ValueError('Profile ini sudah punya hasil produksi; hapus manual jika memang perlu')
@@ -586,6 +714,12 @@ def start_auth(profile, platform='youtube'):
             raise ValueError('Isi TikTok client key dan secret di Pengaturan dulu')
         command = [sys.executable, '-u', 'scripts/tiktok.py', 'auth', '--profile', profile['name']]
         return start_job('auth', command, log, profile=profile['name'], platform='tiktok')
+    if platform == 'instagram':
+        if not instagram.configured():
+            raise ValueError('Isi Meta app ID dan secret Instagram di Pengaturan dulu')
+        instagram.redirect_uri()  # rejects an invalid port before a login is started
+        command = [sys.executable, '-u', 'scripts/instagram.py', 'auth', '--profile', profile['name']]
+        return start_job('auth', command, log, profile=profile['name'], platform='instagram')
     if platform != 'youtube':
         raise ValueError('Platform tidak valid')
     if not profile['oauth_client'].exists():
@@ -601,7 +735,7 @@ def auth_status(name, platform):
         return None
     status, code = job_status(job)
     text = '\n'.join(job_output(job).splitlines()[-40:])
-    url = re.search(r'https://(?:accounts\.google\.com|www\.tiktok\.com)/\S+', text)
+    url = re.search(r'https://(?:accounts\.google\.com|www\.tiktok\.com|www\.facebook\.com)/\S+', text)
     lines = [l for l in text.splitlines() if not l.startswith(('$ ', EXIT_MARK, 'Please visit'))]
     return {'status': status, 'exit_code': code, 'url': url.group(0) if url and status == 'running' else None,
             'log': '\n'.join(lines[-4:])}
@@ -663,8 +797,16 @@ def profile_list():
              'auto': p['auto'], 'channel_id': p['channel_id'], 'authorized': bool(p['channel_id']) and p['token'].exists(),
              'auth': auth_status(p['name'], 'youtube'),
              'tiktok': {'linked': tiktok_linked(p), 'label': (p['tiktok'] or {}).get('label', ''),
-                        'auth': auth_status(p['name'], 'tiktok')}}
+                        'auth': auth_status(p['name'], 'tiktok')},
+             'instagram': instagram_info(p)}
             for p in profiles.all_profiles()]
+
+
+def instagram_redirect():
+    try:
+        return instagram.redirect_uri()
+    except ValueError as error:
+        return str(error)
 
 
 # ---------- HTTP ----------
@@ -714,13 +856,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({'now': now().isoformat(timespec='seconds'), 'agents': AGENTS,
                                    'providers': provider_list(), 'profiles': profile_list(), 'profile': profile['name'], 'categories': CATEGORIES,
                                    'tiktok_app': bool(tiktok.env('TIKTOK_CLIENT_KEY') and tiktok.env('TIKTOK_CLIENT_SECRET')),
+                                   'instagram_app': instagram.configured(),
                                    'batches': batches(profile), 'uploads': uploads_log(profile),
                                    'scheduler': scheduler_info(profile), 'accounts': accounts.describe(),
                                    'order': order_info()})
         if url.path == '/api/settings':
             return self.send_json({'ok': True, 'settings': store.describe(), 'agents': AGENTS,
                                    'providers': store.describe_providers(), 'provider_types': store.PROVIDER_TYPES,
-                                   'redirect': tiktok.redirect_uri(), 'accounts': accounts.describe(), 'order': order_info(),
+                                   'redirect': tiktok.redirect_uri(), 'instagram_redirect': instagram_redirect(),
+                                   'accounts': accounts.describe(), 'order': order_info(),
                                    'account_login': account_login_status()})
         if url.path == '/api/models':
             try:
@@ -795,8 +939,29 @@ class Handler(BaseHTTPRequestHandler):
                                data.get('model', ''))
                 return self.send_json({'ok': True, 'job': job})
             if self.path == '/api/upload':
-                job = upload(profile, str(data.get('manifest', '')), data.get('mode'))
+                job = upload(profile, str(data.get('manifest', '')), data.get('mode'), data.get('caption'))
                 return self.send_json({'ok': True, 'job': job})
+            if self.path == '/api/instagram/select':
+                if running_job(lambda j: j['kind'] == 'upload' and str(j.get('mode', '')).startswith('instagram')
+                               and j.get('profile') == profile['name']):
+                    raise ValueError('Publikasi Instagram masih berjalan; tunggu selesai dulu')
+                if running_job(lambda j: j['kind'] == 'auth' and j.get('platform') == 'instagram'
+                               and j.get('profile') == profile['name']):
+                    raise ValueError('Login Instagram masih berjalan; tunggu selesai dulu')
+                instagram.select_account(profile['name'], str(data.get('account_id', '')))
+                return self.send_json({'ok': True})
+            if self.path == '/api/instagram/disconnect':
+                if running_job(lambda j: j['kind'] == 'upload' and str(j.get('mode', '')).startswith('instagram')
+                               and j.get('profile') == profile['name']):
+                    raise ValueError('Publikasi Instagram masih berjalan; tunggu selesai dulu')
+                if running_job(lambda j: j['kind'] == 'auth' and j.get('platform') == 'instagram'
+                               and j.get('profile') == profile['name']):
+                    raise ValueError('Login Instagram masih berjalan; tunggu selesai dulu')
+                instagram.disconnect(profile['name'])
+                return self.send_json({'ok': True})
+            if self.path == '/api/instagram/clear-state':
+                clear_instagram_state(profile, str(data.get('manifest', '')))
+                return self.send_json({'ok': True})
             if self.path == '/api/auto':
                 set_auto(profile, data.get('on'))
                 return self.send_json({'ok': True})
@@ -915,12 +1080,17 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .who h2{margin:0;font-size:20px;line-height:1.25;word-break:break-word}
 .eyebrow{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);font-weight:600}
 .who .niche{margin:4px 0 8px;color:var(--muted);font-size:13px}
-.platforms{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.platforms{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
 .plat{border:1px solid var(--line);border-radius:12px;padding:12px 14px;background:var(--panel2);display:grid;gap:8px;align-content:start;min-width:0}
 .plat-name{display:flex;gap:8px;align-items:center;font-weight:600}
 .plat-ico{width:24px;height:24px;border-radius:7px;display:grid;place-items:center;color:#fff}
 .plat-ico svg{width:13px;height:13px}
-.yt .plat-ico{background:var(--yt)}.tt .plat-ico{background:var(--tt);color:var(--panel)}
+.yt .plat-ico{background:var(--yt)}.tt .plat-ico{background:var(--tt);color:var(--panel)}.ig .plat-ico{background:linear-gradient(45deg,#f09433,#dc2743 55%,#bc1888)}
+.ig-pick{display:grid;gap:6px}.ig-pick button{justify-content:flex-start;text-align:left}
+.ig-note{font-size:12px;color:var(--muted)}.ig-note.warn{color:var(--warn)}.ig-note.bad{color:var(--bad)}
+.ig-err{font-size:12px;color:var(--bad);margin-top:6px;word-break:break-word}
+.more details.igbox[open]{flex-basis:100%}
+.igcap{width:100%;min-height:130px;resize:vertical;font-size:13px;margin-top:8px}
 .plat .status{font-size:13px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;min-width:0}
 .plat .id{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:var(--muted);word-break:break-all}
 .auth-box{border-radius:10px;padding:10px;font-size:13px;display:grid;gap:8px}
@@ -1112,6 +1282,7 @@ const ICONS={
   ext:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>',
   yt:'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13l11-6.5z"/></svg>',
   gear:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
+  ig:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="4" y="4" width="16" height="16" rx="5"/><circle cx="12" cy="12" r="3.6"/><circle cx="17" cy="7" r=".6" fill="currentColor"/></svg>',
   tt:'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M14 3h3a4.5 4.5 0 0 0 4 4v3a7.4 7.4 0 0 1-4-1.3V15a6 6 0 1 1-6-6v3.2a2.9 2.9 0 1 0 3 2.8z"/></svg>',
 };
 const STAGES=['naskah','narasi','treatment','scene','render','manifest','final'];
@@ -1130,7 +1301,8 @@ const current=()=>state.profiles.find(p=>p.name===state.profile)||{label:state.p
 async function post(url,body){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'ui'},body:JSON.stringify({profile:state.profile,...body})});const j=await r.json().catch(()=>({ok:false,error:'HTTP '+r.status}));if(!j.ok)throw new Error(j.error||'Gagal');return j}
 const media=p=>'/media?path='+encodeURIComponent(p);
 const fmtTime=s=>s?new Date(s).toLocaleString('id-ID',{timeZone:'Asia/Jakarta',dateStyle:'medium',timeStyle:'short'}):'';
-let state=null, openVideos=new Set();
+let state=null, openVideos=new Set(), openCaps=new Set(), igCaps=new Map();
+const fmtDate=sec=>new Date(sec*1000).toLocaleDateString('id-ID',{timeZone:'Asia/Jakarta',dateStyle:'medium'});
 const hhmm=s=>String(s.hour).padStart(2,'0')+'.'+String(s.minute).padStart(2,'0');
 
 function authInfo(a,who){
@@ -1147,7 +1319,7 @@ function renderEmpty(){
   $('#controls').hidden=true;put($('#batches'),);put($('#uploads'),);
 }
 function renderChannel(){
-  const p=current(), t=p.tiktok||{}, s=state.scheduler, busy=[p.auth,t.auth].some(a=>a&&a.status==='running');
+  const p=current(), t=p.tiktok||{}, ig=p.instagram||{}, s=state.scheduler, busy=[p.auth,t.auth,ig.auth].some(a=>a&&a.status==='running');
   const yt=el('div',{class:'plat yt'},
     el('div',{class:'plat-name'},platIco('yt'),'YouTube Shorts'),
     el('div',{class:'status'},p.authorized?pill('Terhubung','ok','check'):pill('Belum login','bad','x'),
@@ -1160,17 +1332,41 @@ function renderChannel(){
     el('div',{class:'row'},el('button',{class:'sm',onclick:()=>startAuth(p,'tiktok'),disabled:busy||!state.tiktok_app},t.linked?'Login ulang':'Login TikTok')),
     state.tiktok_app?null:el('div',{class:'xs muted'},'Isi client key dan secret TikTok di ',el('a',{href:'#',onclick:e=>{e.preventDefault();openSettings()}},'Pengaturan'),' untuk mengaktifkan.'),
     authInfo(t.auth,'TikTok'));
+  const cands=ig.candidates||[], igKnown=ig.linked||cands.length||ig.username;
+  const igCard=el('div',{class:'plat ig'},
+    el('div',{class:'plat-name'},platIco('ig'),'Instagram',el('span',{class:'pill',style:'margin-left:auto'},'Reels')),
+    el('div',{class:'status'},ig.linked?pill('@'+ig.username,'ok','check'):cands.length?pill('Pilih akun','warn'):pill('Belum terhubung','','x'),
+      ig.linked&&ig.expired?pill('kedaluwarsa','bad'):null),
+    ig.linked&&ig.expired?el('div',{class:'ig-note bad'},'Token kedaluwarsa; publikasi ditolak sampai kamu login ulang.'):
+      ig.linked&&ig.expires_at?el('div',{class:'ig-note'+(ig.expires_soon?' warn':'')},'Token berlaku sampai '+fmtDate(ig.expires_at)+
+        (ig.expires_soon?'. Habis kurang dari 7 hari lagi; login ulang supaya publikasi tidak terhenti.':'')):null,
+    !ig.linked&&cands.length?el('div',{class:'ig-pick'},el('div',{class:'ig-note'},'Login menemukan beberapa akun Instagram. Pilih akun untuk channel ini:'),
+      cands.map(c=>el('button',{class:'sm',onclick:()=>igSelect(p,c),disabled:busy},'@'+c.username+(c.page?' · '+c.page:'')))):null,
+    el('div',{class:'row'},el('button',{class:'sm',onclick:()=>startAuth(p,'instagram'),disabled:busy||!state.instagram_app},igKnown?'Login ulang':'Login Instagram'),
+      igKnown?el('button',{class:'sm ghost danger',onclick:()=>igDisconnect(p),disabled:busy},'Putuskan'):null),
+    state.instagram_app?null:el('div',{class:'xs muted'},'Isi Meta app ID dan secret di ',el('a',{href:'#',onclick:e=>{e.preventDefault();openSettings()}},'Pengaturan'),' untuk mengaktifkan.'),
+    authInfo(ig.auth,'Instagram'));
   put($('#channel'),el('div',{class:'hero'},
     el('div',{class:'who'},el('div',{class:'avatar'},(p.label||'?').replace(/^@/,'').charAt(0).toUpperCase()),
       el('div',{style:'min-width:0'},el('div',{class:'eyebrow'},'Channel aktif'),el('h2',{},p.label),
         el('div',{class:'niche'},p.topic+' · '+p.language),
         el('div',{class:'row'},s.auto?pill('Otomatis · '+hhmm(s)+' WIB','ok','clock'):pill('Manual','',null),
           el('button',{class:'ghost sm',onclick:()=>openEdit(p)},'Ubah'),
-          !p.authorized&&!t.linked&&!busy?el('button',{class:'ghost sm danger',onclick:()=>delProfile(p)},'Hapus profile'):null))),
-    el('div',{class:'platforms'},yt,tt)));
+          !p.authorized&&!t.linked&&!igKnown&&!busy?el('button',{class:'ghost sm danger',onclick:()=>delProfile(p)},'Hapus profile'):null))),
+    el('div',{class:'platforms'},yt,tt,igCard)));
+}
+async function igSelect(p,c){
+  if(!confirm('Hubungkan @'+c.username+(c.page?' (Page '+c.page+')':'')+' ke '+p.label+'?\n\nReel channel ini akan dipublikasikan ke akun itu.'))return;
+  try{await post('/api/instagram/select',{account_id:c.account_id});toast('Instagram @'+c.username+' terhubung');refresh()}catch(e){toast(e.message)}
+}
+async function igDisconnect(p){
+  const u=(p.instagram||{}).username;
+  if(!confirm('Putuskan Instagram'+(u?' @'+u:'')+' dari '+p.label+'?\n\nToken dihapus dari komputer ini; publikasi berikutnya butuh login ulang. Reel yang sudah tayang tidak terpengaruh.'))return;
+  try{await post('/api/instagram/disconnect',{});toast('Instagram diputuskan');refresh()}catch(e){toast(e.message)}
 }
 async function startAuth(p,platform){
-  const msg=platform==='tiktok'?'Mulai login TikTok untuk '+p.label+'?\n\nTombol "Buka halaman login" akan muncul di kartu TikTok. Login ke akun TikTok channel ini dan izinkan upload video. Video dikirim sebagai draft ke inbox TikTok; kamu publish sendiri dari aplikasi.':
+  const msg=platform==='instagram'?'Mulai login Instagram untuk '+p.label+'?\n\nTombol "Buka halaman login" akan muncul di kartu Instagram. Login dengan akun Facebook yang mengelola Page tertaut ke akun Instagram Professional channel ini, lalu izinkan semua akses yang diminta. Jika ada beberapa akun Instagram, pilih salah satu di kartu setelah login.':
+    platform==='tiktok'?'Mulai login TikTok untuk '+p.label+'?\n\nTombol "Buka halaman login" akan muncul di kartu TikTok. Login ke akun TikTok channel ini dan izinkan upload video. Video dikirim sebagai draft ke inbox TikTok; kamu publish sendiri dari aplikasi.':
     'Mulai login Google untuk '+p.label+'?\n\nTombol "Buka halaman login" akan muncul di kartu YouTube. Pilih akun dan channel yang benar. Jika channel ID sudah tercatat, token hanya disimpan bila channelnya cocok.';
   if(!confirm(msg))return;
   try{await post('/api/auth',{platform});toast('Klik "Buka halaman login" di kartu channel');refresh()}catch(e){toast(e.message)}
@@ -1224,7 +1420,7 @@ function pipe(stages){
 }
 function renderStory(s,batch){
   if(!s.title)return el('div',{class:'story compact'},el('b',{class:'small'},s.path.split('/').pop()),...pipe(s.stages));
-  const key=s.video, playing=s.video&&openVideos.has(key), p=current(), t=p.tiktok||{};
+  const key=s.video, playing=s.video&&openVideos.has(key), p=current(), t=p.tiktok||{}, ig=p.instagram||{};
   const toggle=()=>{openVideos.has(key)?openVideos.delete(key):openVideos.add(key);render()};
   const thumb=!s.video?el('div',{class:'thumb none'},'video tidak ada di sini'):
     playing?el('video',{src:media(s.video),controls:true,autoplay:true,preload:'metadata',poster:s.poster?media(s.poster):null}):
@@ -1236,8 +1432,23 @@ function renderStory(s,batch){
   if(priv)pills.push(priv.video_id?el('a',{class:'pill',href:'https://youtu.be/'+priv.video_id,target:'_blank',rel:'noopener'},'private test'):pill('private test'));
   if(tt)pills.push(pill('TikTok · '+({sent_to_inbox:'draft di inbox',processing:'diproses',failed:'gagal',upload_started:'status tidak pasti'}[tt.status]||tt.status),
     tt.status==='sent_to_inbox'?'ok':tt.status==='failed'?'bad':'warn'));
+  const igs=s.uploads['instagram-upload-state.json'], igt=s.uploads['instagram-test-state.json'];
+  const igv=igView(igs,s.uploading_mode);
+  if(igv)pills.push(igs.status==='published'&&/^https:\/\//.test(igs.permalink||'')?el('a',{class:'pill ok',href:igs.permalink,target:'_blank',rel:'noopener'},platIco('ig'),'Instagram · tayang ',ic('ext')):
+    pill('Instagram · '+igv[0],igv[1]));
+  if(igt)pills.push(igt.status==='ready'?pill('Uji OK (belum tayang)','ok','check'):igt.status==='failed'?pill('Uji Instagram gagal','bad'):
+    pill(s.uploading_mode==='instagram-test'?'Uji Instagram berjalan':'Uji Instagram terhenti','warn'));
   if(s.uploading)pills.push(el('span',{class:'pill warn'},el('span',{class:'dot pulse'}),'mengunggah…'));
   const ready=!batch.archived&&s.video&&s.valid==='ok'&&!s.uploading;
+  const canIg=ready&&ig.linked&&!ig.expired&&(!igs||igs.status==='failed');
+  // Lost publish response: only the container status at Meta can tell whether the Reel is live.
+  const canCheck=!batch.archived&&!s.uploading&&ig.linked&&!ig.expired&&igs&&igs.status==='publishing'&&!igs.media_id&&!!igs.container_id;
+  const igErr=igs&&igs.error&&(igv[1]!=='ok')?el('div',{class:'ig-err'},'Instagram: '+igs.error):
+    igt&&igt.status==='failed'&&igt.error?el('div',{class:'ig-err'},'Uji Instagram: '+igt.error):null;
+  const igBtns=[canIg?el('button',{class:'sm',onclick:()=>doUpload(s,'instagram-test')},'Uji Instagram'):null,
+    canIg?el('button',{class:'sm primary',onclick:()=>doUpload(s,'instagram')},'Publikasikan Reel'):null,
+    canCheck?el('button',{class:'sm',onclick:()=>igCheck(s)},'Periksa status'):null,
+    igv&&igv[2]&&!s.uploading?el('button',{class:'sm ghost danger',onclick:()=>igClear(s,igs)},'Hapus status (sudah dicek)'):null].filter(Boolean);
   const canYt=ready&&p.authorized&&!up;
   const ytBtns=[canYt&&!priv?el('button',{class:'sm',onclick:()=>doUpload(s,'private')},'Private'):null,
     canYt?el('button',{class:'sm',onclick:()=>doUpload(s,'schedule')},'Jadwalkan'):null,
@@ -1246,19 +1457,63 @@ function renderStory(s,batch){
   const actions=el('div',{class:'actions'},
     ytBtns.length?el('div',{class:'act'},el('span',{class:'act-label'},platIco('yt'),'YouTube'),ytBtns):null,
     ttBtn?el('div',{class:'act'},el('span',{class:'act-label'},platIco('tt'),'TikTok'),ttBtn):null,
+    igBtns.length?el('div',{class:'act'},el('span',{class:'act-label'},platIco('ig'),'Instagram'),igBtns):null,
     playing?el('button',{class:'sm ghost',onclick:toggle},'Tutup video'):null);
   return el('div',{class:'story'+(playing?' playing':'')},thumb,el('div',{style:'min-width:0'},
     el('h3',{},s.title),
     s.publish_at?el('div',{class:'meta'},'Jadwal tayang: '+fmtTime(s.publish_at)):null,
     el('div',{class:'pills'},pills),
+    igErr,
     ...pipe(s.stages),
     actions.childNodes.length?actions:null,
     el('div',{class:'more'},
+      canIg&&s.ig_caption?igCaption(s):null,
       s.caption&&t.linked?el('details',{class:'caption'},el('summary',{},'Caption TikTok'),el('pre',{},s.caption),
         el('button',{class:'sm',style:'margin-top:8px',onclick:()=>navigator.clipboard.writeText(s.caption).then(()=>toast('Caption disalin'),()=>toast('Gagal menyalin'))},ic('copy'),'Salin caption')):null,
       s.sources.length?el('details',{},el('summary',{},s.sources.length+' sumber'),el('ul',{class:'sources small'},s.sources.map(u=>el('li',{},el('a',{href:u,target:'_blank',rel:'noopener'},u))))):null)));
 }
+function igView(st,mode){
+  // [label, pill class, needs a manual check]
+  if(!st)return null;
+  if(st.status==='published')return ['tayang','ok'];
+  if(st.status==='failed')return ['gagal','bad'];
+  if(mode==='instagram-check')return ['memeriksa status','warn'];
+  const running=mode==='instagram';
+  const busy={started:'dimulai',uploading:'mengunggah',processing:'diproses',publishing:'mempublikasikan'}[st.status];
+  if(running&&busy)return [busy,'warn'];
+  return ['Perlu diperiksa','warn',true];
+}
+function igCaption(s){
+  const key=s.manifest, text=igCaps.has(key)?igCaps.get(key):s.ig_caption;
+  const count=el('span',{class:'xs muted'},[...text].length+'/2200');
+  const box=el('textarea',{class:'igcap','aria-label':'Caption Instagram',spellcheck:'false',
+    oninput:e=>{igCaps.set(key,e.target.value);count.textContent=[...e.target.value].length+'/2200'}});
+  box.value=text;
+  return el('details',{class:'caption igbox',open:openCaps.has(key)||null,ontoggle:e=>{e.target.open?openCaps.add(key):openCaps.delete(key)}},
+    el('summary',{},'Caption Instagram'+(igCaps.has(key)&&igCaps.get(key)!==s.ig_caption?' (diubah)':'')),box,
+    el('div',{class:'row',style:'margin-top:6px'},count,
+      el('button',{class:'sm ghost',onclick:()=>{igCaps.delete(key);render()}},'Kembalikan bawaan')));
+}
+async function igClear(s,st){
+  const u=(st&&st.username)||(current().instagram||{}).username||'';
+  if(!confirm('Hapus status Instagram untuk "'+s.title+'"?\n\nPeriksa dulu akun Instagram'+(u?' @'+u:'')+': jika Reel ini sudah tayang di sana, JANGAN hapus. Coba Periksa status dulu jika tombolnya ada. Setelah status dihapus, tombol Publikasikan Reel muncul lagi dan video bisa tayang dua kali. File status lama disimpan sebagai cadangan.'))return;
+  try{await post('/api/instagram/clear-state',{manifest:s.manifest});toast('Status Instagram dihapus (cadangan disimpan)');refresh()}catch(e){toast(e.message)}
+}
+async function igCheck(s){
+  if(!confirm('Periksa status Reel "'+s.title+'" di Instagram?\n\nHanya membaca status container di Meta; tidak mempublikasikan ulang. Jika Reel sudah terbit, status menjadi tayang. Jika masih tidak pasti, periksa akun Instagram sendiri.'))return;
+  try{await post('/api/upload',{manifest:s.manifest,mode:'instagram-check'});toast('Pemeriksaan status dimulai');refresh()}catch(e){toast(e.message)}
+}
 async function doUpload(s,mode){
+  if(mode==='instagram'||mode==='instagram-test'){
+    const caption=igCaps.has(s.manifest)?igCaps.get(s.manifest):s.ig_caption, u=(current().instagram||{}).username;
+    if(!caption.trim())return toast('Caption Instagram kosong');
+    if([...caption].length>2200)return toast('Caption lebih dari 2200 karakter');
+    const ask=mode==='instagram'?'Publikasikan "'+s.title+'" sebagai Reel ke @'+u+'? Ini langsung tayang publik.':
+      'Uji Instagram untuk "'+s.title+'" ke @'+u+'?\n\nVideo diunggah dan diproses Instagram, tetapi TIDAK dipublikasikan. Tidak ada yang tayang.';
+    if(!confirm(ask))return;
+    try{await post('/api/upload',{manifest:s.manifest,mode,caption});toast(mode==='instagram'?'Publikasi Reel dimulai':'Uji Instagram dimulai');refresh()}catch(e){toast(e.message)}
+    return;
+  }
   const label={private:'PRIVATE (tidak terlihat publik)',schedule:'TERJADWAL, tayang public '+fmtTime(s.publish_at),public:'PUBLIC SEKARANG, langsung tayang di channel'}[mode];
   const p=current();
   const msg=mode==='tiktok'?'Kirim "'+s.title+'" sebagai DRAFT ke inbox TikTok '+((p.tiktok||{}).label||p.label)+'?\n\nBelum tayang: buka aplikasi TikTok, tempel caption, lalu publish. Maks 5 draft tertunda per 24 jam.':
@@ -1266,7 +1521,7 @@ async function doUpload(s,mode){
   if(!confirm(msg))return;
   try{await post('/api/upload',{manifest:s.manifest,mode});toast('Upload dimulai');refresh()}catch(e){toast(e.message)}
 }
-const MODES={private:'private',schedule:'terjadwal',public:'public',tiktok:'TikTok draft'};
+const MODES={private:'private',schedule:'terjadwal',public:'public',tiktok:'TikTok draft',instagram:'Instagram Reel','instagram-test':'Uji Instagram','instagram-check':'Periksa Instagram'};
 function render(){
   if(!state)return;
   $('#clock').textContent=fmtTime(state.now)+' WIB';
@@ -1315,14 +1570,16 @@ async function refresh(){
     if(j.ok===false){if(profile){profile='';return refresh()}$('#clock').textContent=j.error;return}
     state=j;
     // Keep playing videos untouched: only re-render when nothing is playing.
-    if(![...document.querySelectorAll('video')].some(v=>!v.paused))render();
+    // Nor while a caption is being edited, so the cursor stays put.
+    const typing=document.activeElement&&document.activeElement.classList.contains('igcap');
+    if(!typing&&![...document.querySelectorAll('video')].some(v=>!v.paused))render();
   }catch(e){$('#clock').textContent='app tidak terhubung'}
 }
 let editing=null;
 function openForm(p){
   const f=$('#addForm'), x=f.elements;editing=p?p.name:null;f.reset();x.name.readOnly=!!p;
   $('#addTitle').textContent=p?'Ubah channel '+p.label:'Tambah channel';
-  $('#addHint').textContent=p?'Berlaku untuk produksi dan upload berikutnya. Login dan mode otomatis tidak berubah.':'Profile disimpan dulu. Login YouTube dan TikTok dilakukan dari kartu channel kapan saja.';
+  $('#addHint').textContent=p?'Berlaku untuk produksi dan upload berikutnya. Login dan mode otomatis tidak berubah.':'Profile disimpan dulu. Login YouTube, TikTok dan Instagram dilakukan dari kartu channel kapan saja.';
   $('#catSel').value='28';
   if(p){const d=p.form;x.name.value=p.name;
     for(const k of ['label','topic','brief','language','elevenlabs_voice_id','category_id','language_code'])x[k].value=d[k]??'';
@@ -1340,7 +1597,7 @@ $('#addForm').onsubmit=async e=>{
     const r=await post('/api/profile/create',body);$('#addDlg').close();e.target.reset();
     profile=r.profile;try{localStorage.setItem('profile',profile)}catch(_){}state=null;await refresh();
     toast('Channel dibuat. Login YouTube dari kartu channel saat siap.')}catch(err){toast(err.message)}};
-const SET_GROUPS=[['TikTok',['TIKTOK_CLIENT_KEY','TIKTOK_CLIENT_SECRET']],['ElevenLabs',['ELEVENLABS_API_KEY','ELEVENLABS_VOICE_ID','ELEVENLABS_MODEL_ID']]];
+const SET_GROUPS=[['TikTok',['TIKTOK_CLIENT_KEY','TIKTOK_CLIENT_SECRET']],['Instagram',['INSTAGRAM_APP_ID','INSTAGRAM_APP_SECRET','INSTAGRAM_REDIRECT_PORT','INSTAGRAM_CONFIG_ID']],['ElevenLabs',['ELEVENLABS_API_KEY','ELEVENLABS_VOICE_ID','ELEVENLABS_MODEL_ID']]];
 let settings=null, cleared=new Set();
 async function openSettings(){
   try{const r=await fetch('/api/settings');settings=await r.json();if(!settings.ok)throw new Error(settings.error||'Gagal')}catch(e){return toast(e.message)}
@@ -1356,7 +1613,9 @@ async function openSettings(){
     return el('div',{class:'field'},el('span',{class:'row'},s.label,src(s)),el('div',{class:'set-row'},input,clear));
   };
   put($('#setBody'),SET_GROUPS.map(([g,keys])=>el('fieldset',{},el('legend',{},g),keys.map(k=>field(by[k])),
-    g==='TikTok'?el('div',{class:'xs muted'},'Redirect URI di app TikTok: ',el('code',{},settings.redirect)):null)),
+    g==='TikTok'?el('div',{class:'xs muted'},'Redirect URI di app TikTok: ',el('code',{},settings.redirect)):null,
+    g==='Instagram'?el('div',{class:'xs muted'},'Redirect URI untuk app Meta (Facebook Login for Business → Valid OAuth Redirect URIs): ',el('code',{},settings.instagram_redirect),
+      '. Configuration ID adalah ID konfigurasi Facebook Login for Business; jika diisi, login memakai konfigurasi itu dan menggantikan daftar izin (scope). Port diganti? Samakan juga INSTAGRAM_REDIRECT_PORT di .env agar port Docker ikut.'):null)),
     el('fieldset',{id:'provBox'}),el('fieldset',{id:'orderBox'}),el('fieldset',{id:'acctBox'}));
   orderDraft=null;
   renderProviders();renderOrder();renderAccounts();
