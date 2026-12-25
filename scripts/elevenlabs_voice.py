@@ -22,6 +22,8 @@ def main():
     parser.add_argument('text', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--delivery', choices=DELIVERY_SETTINGS, help='Delivery preset for eleven_multilingual_v2')
+    parser.add_argument('--previous-text', type=Path, help='UTF-8 text immediately before this segment')
+    parser.add_argument('--next-text', type=Path, help='UTF-8 text immediately after this segment')
     args = parser.parse_args()
     key = os.environ.get('ELEVENLABS_API_KEY', '')
     voice = os.environ.get('ELEVENLABS_VOICE_ID', '')
@@ -33,6 +35,12 @@ def main():
     url = 'https://api.elevenlabs.io/v1/text-to-speech/' + urllib.parse.quote(voice, safe='')
     model = os.environ.get('ELEVENLABS_MODEL_ID', 'eleven_multilingual_v2')
     payload = {'text': text, 'model_id': model}
+    for argument, field in ((args.previous_text, 'previous_text'), (args.next_text, 'next_text')):
+        if argument:
+            context = argument.read_text(encoding='utf-8').strip()
+            if not context:
+                parser.error(f'{field} input text is empty')
+            payload[field] = context
     if args.delivery:
         if model != 'eleven_multilingual_v2':
             parser.error('--delivery presets currently require ELEVENLABS_MODEL_ID=eleven_multilingual_v2')

@@ -21,6 +21,7 @@ Setiap channel YouTube punya satu profile (nama: huruf kecil, angka, tanda hubun
 - Alur produksi juga memakai `yt-script` untuk naskah dan opsi hook, prinsip `yt-shorts` untuk struktur, `yt-edit` jika ada transkrip bertimestamp, serta `yt-package` dan `yt-seo` untuk judul dan deskripsi. Laporan disimpan di folder cerita; skor berbasis bahasa Inggris hanya panduan dan tidak menjamin hasil. Skill audit, retensi, chapter, komentar, dan perencanaan dipakai hanya jika ada kebutuhan dan data yang sesuai.
 - `category_id`, `language_code`: kategori dan bahasa video di YouTube (28 = Science & Technology, 27 = Education, 24 = Entertainment).
 - `elevenlabs_voice_id`: suara khusus channel; kosong berarti voice default dari Pengaturan atau `.env`.
+- Narasi ElevenLabs diarahkan per bagian agar intonasinya sesuai isi. Untuk Multilingual v2, preset `--delivery` mengatur gaya pembacaan, sedangkan `--previous-text` dan `--next-text` dapat memberi konteks teks antarbagiannya. Hasil suara tetap perlu didengarkan karena ekspresi dan pelafalan tidak dijamin.
 - `slots`: tiga jam tayang WIB; `auto`, `hour`, `minute`: ikut scheduler harian atau manual saja.
 - `token_file`, `oauth_client_file`, `outputs_dir`: opsional. Default `credentials/youtube-token-<nama>.json`, `credentials/youtube-oauth.json` dan `outputs/<nama>/`. Profile `shorttku` memakai lokasi lama agar riwayatnya tetap.
 
