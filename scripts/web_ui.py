@@ -30,7 +30,7 @@ AGENTS = ('claude', 'codex', 'opencode', 'devin')
 EXIT_MARK = 'UI_EXIT'
 REQUEST_FILE = 'request.txt'  # user's idea or script for one batch
 REQUEST_MAX = 8000
-# claude takes aliases (latest of a family) or full model IDs; codex and opencode list theirs; devin offers only its default.
+# Claude takes aliases or full model IDs; other agents list their available models.
 CLAUDE_MODELS = ['fable', 'opus', 'sonnet', 'haiku', 'claude-fable-5-1', 'claude-opus-5-5', 'claude-sonnet-5-5',
                  'claude-haiku-4-5-20251001']
 MODELS_TTL = 600
@@ -357,26 +357,50 @@ def list_models(agent):
     """Models offered for one agent; an empty list means only its default."""
     if agent == 'claude':
         return CLAUDE_MODELS
-    if agent == 'devin':
-        return []
-    command = {'codex': ['codex', 'debug', 'models'], 'opencode': ['opencode', 'models']}[agent]
+    command = {'codex': ['codex', 'debug', 'models'], 'opencode': ['opencode', 'models'],
+               'devin': ['devin', 'models', 'list', '--format', 'json', '--process-model', 'in-process']}[agent]
     with _models_lock:
-        cached = _models.get(agent)
+        devin_accounts = accounts.list_accounts('devin') if agent == 'devin' else []
+        cache_key = (agent, tuple(a['name'] for a in devin_accounts)) if agent == 'devin' else agent
+        cached = _models.get(cache_key)
         if cached and time.time() - cached[0] < MODELS_TTL:
             return cached[1]
         try:
-            out = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=90,
-                                 stdin=subprocess.DEVNULL, env=store.environ()).stdout
+            env = store.environ()
+            if agent == 'devin':
+                found = []
+                for account in devin_accounts:
+                    child_env = {**env, **accounts.account_env('devin', account)}
+                    try:
+                        result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=30,
+                                                stdin=subprocess.DEVNULL, env=child_env)
+                    except (OSError, subprocess.SubprocessError):
+                        continue
+                    if result.returncode:
+                        continue
+                    try:
+                        catalog = json.loads(result.stdout)
+                        found = list(dict.fromkeys(v['model_uid'] for family in catalog['families']
+                                                   for v in family['variants']
+                                                   if isinstance(v.get('model_uid'), str)
+                                                   and store.MODEL.fullmatch(v['model_uid'])))
+                    except (ValueError, KeyError, TypeError):
+                        continue
+                    if found:
+                        break
+            else:
+                out = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=90,
+                                     stdin=subprocess.DEVNULL, env=env).stdout
             if agent == 'codex':
                 catalog = json.loads(out[out.index('{'):])['models']
                 found = [m['slug'] for m in sorted(catalog, key=lambda m: m.get('priority', 99))
                          if m.get('visibility') == 'list']
-            else:
+            elif agent == 'opencode':
                 found = [line.strip() for line in out.splitlines() if '/' in line and store.MODEL.match(line.strip())]
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
             found = []
         # A failed listing is retried sooner than a good one.
-        _models[agent] = (time.time() if found else time.time() - MODELS_TTL + 60, found)
+        _models[cache_key] = (time.time() if found else time.time() - MODELS_TTL + 60, found)
         return found
 
 

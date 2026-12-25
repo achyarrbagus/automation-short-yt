@@ -113,8 +113,36 @@ class LoginCodeRouteTest(unittest.TestCase):
 
 
 class ListModelsTest(unittest.TestCase):
-    def test_list_models_devin_empty(self):
-        with mock.patch.object(web_ui.subprocess, 'run', side_effect=AssertionError('no CLI call')):
+    def setUp(self):
+        web_ui._models.clear()
+        self.addCleanup(web_ui._models.clear)
+
+    def test_list_models_devin_uses_account_and_filters_catalog(self):
+        catalog = {'families': [{'variants': [{'model_uid': 'adaptive'}, {'model_uid': 'swe-2-1'},
+                                             {'model_uid': 'adaptive'}, {'model_uid': 'bad model'}]}]}
+        result = mock.Mock(returncode=0, stdout=json.dumps(catalog))
+        with mock.patch.object(web_ui.accounts, 'list_accounts', return_value=[{'name': 'first'}]), \
+             mock.patch.object(web_ui.accounts, 'account_env', return_value={'XDG_DATA_HOME': '/account'}), \
+             mock.patch.object(web_ui.store, 'environ', return_value={}), \
+             mock.patch.object(web_ui.subprocess, 'run', return_value=result) as run:
+            self.assertEqual(web_ui.list_models('devin'), ['adaptive', 'swe-2-1'])
+            self.assertEqual(web_ui.list_models('devin'), ['adaptive', 'swe-2-1'])
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.kwargs['env']['XDG_DATA_HOME'], '/account')
+            self.assertIn('--format', run.call_args.args[0])
+
+    def test_devin_falls_back_to_next_account(self):
+        catalog = {'families': [{'variants': [{'model_uid': 'adaptive'}]}]}
+        with mock.patch.object(web_ui.accounts, 'list_accounts', return_value=[{'name': 'first'}, {'name': 'second'}]), \
+             mock.patch.object(web_ui.accounts, 'account_env', side_effect=lambda agent, a: {'XDG_DATA_HOME': a['name']}), \
+             mock.patch.object(web_ui.store, 'environ', return_value={}), \
+             mock.patch.object(web_ui.subprocess, 'run', side_effect=[mock.Mock(returncode=1),
+                                                                      mock.Mock(returncode=0, stdout=json.dumps(catalog))]):
+            self.assertEqual(web_ui.list_models('devin'), ['adaptive'])
+
+    def test_devin_without_accounts_offers_default_only(self):
+        with mock.patch.object(web_ui.accounts, 'list_accounts', return_value=[]), \
+             mock.patch.object(web_ui.subprocess, 'run', side_effect=AssertionError('no CLI call')):
             self.assertEqual(web_ui.list_models('devin'), [])
 
 
