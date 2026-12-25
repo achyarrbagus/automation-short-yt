@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import errno
+import pty
 import re
 import select
 import shutil
@@ -17,6 +18,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -370,24 +372,23 @@ def login_code_pipe(name):
     return Path(tempfile.gettempdir()) / 'devin-login' / f'{name}.fifo'
 
 
-def _read_code(fd, proc, deadline):
-    """Wait for one line on the code pipe; None if the login ran out of time or devin exited first."""
-    data = b''
-    while b'\n' not in data:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or proc.poll() is not None:
-            return None
-        if select.select([fd], [], [], min(remaining, 0.2))[0]:
-            try:
-                data += os.read(fd, 1024)
-            except BlockingIOError:
-                pass
-    return data.split(b'\n', 1)[0].strip()
+# Escape sequences Devin's terminal UI writes around the sign-in line: OSC (hyperlinks), CSI (cursor, modes), others.
+TERM_ESCAPES = re.compile(rb'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[0-?@-Z\\^_]|\r')
+
+
+def _emit(line, code):
+    """Print one line of Devin's output for the UI job log, without escape sequences and never with the code."""
+    line = TERM_ESCAPES.sub(b'', line)
+    if code:
+        line = line.replace(code, b'***')
+    sys.stdout.buffer.write(line)
+    sys.stdout.buffer.flush()
 
 
 def login_devin(name, label='', devin='devin', timeout=300):
-    """Manual-token login for a new Devin account. Devin's output (the sign-in URL) goes to our stdout for the UI
-    job log; the code the owner pastes arrives through login_code_pipe() and goes to devin's stdin, never to output."""
+    """Manual-token login for a new Devin account. Devin only reads the code from a terminal, so it runs on a
+    pseudo-terminal: its output (the sign-in URL) is cleaned and goes to our stdout for the UI job log; the code the
+    owner pastes arrives through login_code_pipe() and is typed into the terminal, never printed."""
     home = devin_home(name)
     with store.connect() as con:
         if con.execute('SELECT 1 FROM accounts WHERE agent = ? AND name = ?', ('devin', name)).fetchone():
@@ -395,61 +396,84 @@ def login_devin(name, label='', devin='devin', timeout=300):
     shutil.rmtree(home, ignore_errors=True)  # leftovers of a crashed login
     home.mkdir(parents=True)
     pipe = login_code_pipe(name)
-    deadline = time.monotonic() + timeout
-    fds, proc = [], None
     tmp = pipe.with_name(pipe.name + '.tmp')
+    deadline = time.monotonic() + timeout
+    fifo, master, proc, code, out = [], None, None, None, b''
     sys.stdout.flush()
+
+    def close_fifo():
+        for fd in fifo:
+            os.close(fd)
+        fifo.clear()
+        pipe.unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
+
     try:
         # Open under a temporary name, then rename: once the pipe exists, someone is reading it. Our own idle writer
         # keeps the reader from seeing end-of-file, so select() just waits for the code or the deadline.
         pipe.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         tmp.unlink(missing_ok=True)
         os.mkfifo(tmp, 0o600)
-        fds.append(os.open(tmp, os.O_RDONLY | os.O_NONBLOCK))
-        fds.append(os.open(tmp, os.O_WRONLY | os.O_NONBLOCK))
+        fifo.append(os.open(tmp, os.O_RDONLY | os.O_NONBLOCK))
+        fifo.append(os.open(tmp, os.O_WRONLY | os.O_NONBLOCK))
         tmp.rename(pipe)
-        proc = subprocess.Popen([devin, 'auth', 'login', '--force-manual-token-flow', '--process-model', 'in-process'],
-                                env={**os.environ, 'XDG_DATA_HOME': str(home)}, stdin=subprocess.PIPE)
-        code = _read_code(fds[0], proc, deadline)
-        for fd in fds:
-            os.close(fd)
-        fds = []
-        pipe.unlink(missing_ok=True)
-        returncode = None
-        if code is not None or proc.poll() is not None:
-            try:
-                proc.stdin.write(code + b'\n' if code else b'')
-                proc.stdin.close()
-            except BrokenPipeError:
-                pass
-            try:
-                returncode = proc.wait(max(deadline - time.monotonic(), 0))
-            except subprocess.TimeoutExpired:
-                pass
-        if returncode is None:
-            proc.kill()
-            proc.wait()
-            proc.stdin.close()
+        master, slave = pty.openpty()
+        attrs = termios.tcgetattr(slave)
+        attrs[3] &= ~termios.ECHO  # the terminal itself must not echo the code back
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
+        try:
+            proc = subprocess.Popen([devin, 'auth', 'login', '--force-manual-token-flow', '--process-model', 'in-process'],
+                                    env={**os.environ, 'XDG_DATA_HOME': str(home)},
+                                    stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+        finally:
+            os.close(slave)
+        while time.monotonic() < deadline:
+            ready = select.select([master] + fifo[:1], [], [], min(max(deadline - time.monotonic(), 0), 0.2))[0]
+            if fifo and fifo[0] in ready:
+                try:
+                    data = os.read(fifo[0], 1024)
+                except BlockingIOError:
+                    data = b''
+                if b'\n' in data:
+                    code = data.split(b'\n', 1)[0].strip()
+                    close_fifo()
+                    if code:
+                        os.write(master, code + b'\r')
+            if master in ready:
+                try:
+                    data = os.read(master, 4096)
+                except OSError:  # EIO: devin exited and closed the terminal
+                    data = b''
+                if not data:
+                    break
+                out += data
+                *lines, out = out.split(b'\n')
+                for line in lines:
+                    _emit(line + b'\n', code)
+            elif proc.poll() is not None and not ready:
+                break
+        else:
+            proc.kill()  # out of time; killing first so closing the terminal cannot pass for a normal exit
+        if out:
+            _emit(out + b'\n', code)
+        close_fifo()
+        os.close(master)
+        master = None
+        returncode = proc.wait()
+        if returncode < 0:
             print('Login Devin dibatalkan: waktu habis', flush=True)
         elif returncode == 0 and (home / 'devin' / 'credentials.toml').is_file():
             save_account('devin', name, label)
             return 0
     except BaseException:
-        if proc:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-        for fd in fds:
-            os.close(fd)
-        pipe.unlink(missing_ok=True)
-        tmp.unlink(missing_ok=True)
+        if proc and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if master is not None:
+            os.close(master)
+        close_fifo()
         shutil.rmtree(home, ignore_errors=True)
         raise
-    pipe.unlink(missing_ok=True)
     shutil.rmtree(home, ignore_errors=True)
     return returncode or 1
 

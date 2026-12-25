@@ -419,6 +419,7 @@ class LoginTest(AccountsTestCase):
 class DevinLoginTest(AccountsTestCase):
     FAKE = ('#!/bin/sh\n'
             'echo "Visit https://app.devin.ai/auth/cli/continue?state=x to sign in, then copy the code and paste it below."\n'
+            '[ -t 0 ] || { echo "Error: Failed to read code - user canceled"; exit 1; }\n'
             'read code\n'
             'if [ "$code" = GOOD ]; then\n'
             '  mkdir -p "$XDG_DATA_HOME/devin" && echo "token = 1" > "$XDG_DATA_HOME/devin/credentials.toml"\n'
