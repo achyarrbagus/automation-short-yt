@@ -9,10 +9,14 @@ Limits are stored apart from the accounts so the implicit account can be limited
 import argparse
 import json
 import os
+import errno
 import re
+import select
 import shutil
+import stat
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -333,14 +337,122 @@ def login_codex(name, label='', codex='codex'):
     return code or 1
 
 
+def login_code_pipe(name):
+    """FIFO through which the UI hands the pasted sign-in code to a waiting Devin login."""
+    return devin_home(name) / 'login-code.fifo'
+
+
+def _read_code(fd, proc, deadline):
+    """Wait for one line on the code pipe; None if the login ran out of time or devin exited first."""
+    data = b''
+    while b'\n' not in data:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or proc.poll() is not None:
+            return None
+        if select.select([fd], [], [], min(remaining, 0.2))[0]:
+            try:
+                data += os.read(fd, 1024)
+            except BlockingIOError:
+                pass
+    return data.split(b'\n', 1)[0].strip()
+
+
+def login_devin(name, label='', devin='devin', timeout=300):
+    """Manual-token login for a new Devin account. Devin's output (the sign-in URL) goes to our stdout for the UI
+    job log; the code the owner pastes arrives through login_code_pipe() and goes to devin's stdin, never to output."""
+    home = devin_home(name)
+    with store.connect() as con:
+        if con.execute('SELECT 1 FROM accounts WHERE agent = ? AND name = ?', ('devin', name)).fetchone():
+            raise ValueError('Akun sudah ada')
+    shutil.rmtree(home, ignore_errors=True)  # leftovers of a crashed login
+    home.mkdir(parents=True)
+    pipe = login_code_pipe(name)
+    deadline = time.monotonic() + timeout
+    fds, proc = [], None
+    sys.stdout.flush()
+    try:
+        # Open under a temporary name, then rename: once the pipe exists, someone is reading it. Our own idle writer
+        # keeps the reader from seeing end-of-file, so select() just waits for the code or the deadline.
+        tmp = pipe.with_name(pipe.name + '.tmp')
+        os.mkfifo(tmp, 0o600)
+        fds.append(os.open(tmp, os.O_RDONLY | os.O_NONBLOCK))
+        fds.append(os.open(tmp, os.O_WRONLY | os.O_NONBLOCK))
+        tmp.rename(pipe)
+        proc = subprocess.Popen([devin, 'auth', 'login', '--force-manual-token-flow', '--process-model', 'in-process'],
+                                env={**os.environ, 'XDG_DATA_HOME': str(home)}, stdin=subprocess.PIPE)
+        code = _read_code(fds[0], proc, deadline)
+        for fd in fds:
+            os.close(fd)
+        fds = []
+        pipe.unlink()
+        returncode = None
+        if code is not None or proc.poll() is not None:
+            try:
+                proc.stdin.write(code + b'\n' if code else b'')
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+            try:
+                returncode = proc.wait(max(deadline - time.monotonic(), 0))
+            except subprocess.TimeoutExpired:
+                pass
+        if returncode is None:
+            proc.kill()
+            proc.wait()
+            proc.stdin.close()
+            print('Login Devin dibatalkan: waktu habis', flush=True)
+        elif returncode == 0 and (home / 'devin' / 'credentials.toml').is_file():
+            save_account('devin', name, label)
+            return 0
+    except BaseException:
+        if proc:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        for fd in fds:
+            os.close(fd)
+        shutil.rmtree(home, ignore_errors=True)
+        raise
+    shutil.rmtree(home, ignore_errors=True)
+    return returncode or 1
+
+
+def submit_login_code(name, code):
+    """Hand the pasted sign-in code to the Devin login waiting for it."""
+    code = (code or '').strip()
+    if not 1 <= len(code) <= 200 or any(c.isspace() for c in code):
+        raise ValueError('Kode tidak valid')
+    try:
+        fd = os.open(login_code_pipe(name), os.O_WRONLY | os.O_NONBLOCK)
+    except OSError as e:
+        if isinstance(e, FileNotFoundError) or e.errno == errno.ENXIO:
+            raise ValueError('Tidak ada login Devin yang menunggu kode') from None
+        raise
+    try:
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            raise ValueError('Tidak ada login Devin yang menunggu kode')
+        os.write(fd, code.encode() + b'\n')
+    finally:
+        os.close(fd)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest='command', required=True)
     login = sub.add_parser('login-codex', help='sign in a new Codex account with device auth')
     login.add_argument('--name', required=True)
     login.add_argument('--label', default='')
+    login = sub.add_parser('login-devin', help='sign in a new Devin account; the code comes from the UI')
+    login.add_argument('--name', required=True)
+    login.add_argument('--label', default='')
     args = p.parse_args()
     try:
+        if args.command == 'login-devin':
+            return login_devin(args.name, args.label)
         return login_codex(args.name, args.label)
     except ValueError as e:
         print(e, file=sys.stderr)

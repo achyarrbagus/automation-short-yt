@@ -1,6 +1,8 @@
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -312,6 +314,123 @@ class LoginTest(AccountsTestCase):
         accounts.login_codex('main', codex=ok)
         with self.assertRaises(ValueError):
             accounts.login_codex('main', codex=ok)
+
+
+class DevinLoginTest(AccountsTestCase):
+    FAKE = ('#!/bin/sh\n'
+            'echo "Visit https://app.devin.ai/auth/cli/continue?state=x to sign in, then copy the code and paste it below."\n'
+            'read code\n'
+            'if [ "$code" = GOOD ]; then\n'
+            '  mkdir -p "$XDG_DATA_HOME/devin" && echo "token = 1" > "$XDG_DATA_HOME/devin/credentials.toml"\n'
+            '  exit 0\n'
+            'fi\n'
+            'echo "Error: invalid code"\n'
+            'exit 1\n')
+
+    def setUp(self):
+        super().setUp()
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'devin'
+        path.write_text(self.FAKE)
+        path.chmod(0o755)
+        self.devin = str(path)
+        self.out = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'out.log'
+
+    def names(self):
+        return [a['name'] for a in accounts.list_accounts('devin')]
+
+    def start(self, name, **kwargs):
+        """Run login_devin in a thread with stdout/stderr (ours and the child's) captured to self.out."""
+        result = {}
+
+        def run():
+            result['code'] = accounts.login_devin(name, devin=self.devin, **kwargs)
+
+        sys.stdout.flush()
+        sys.stderr.flush()
+        saved = os.dup(1), os.dup(2)
+        with open(self.out, 'wb') as f:
+            os.dup2(f.fileno(), 1)
+            os.dup2(f.fileno(), 2)
+
+        def restore():
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.dup2(saved[0], 1)
+            os.dup2(saved[1], 2)
+            os.close(saved[0])
+            os.close(saved[1])
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        return thread, result, restore
+
+    def finish(self, thread, restore, limit=10):
+        thread.join(limit)
+        restore()
+        self.assertFalse(thread.is_alive(), 'login did not finish')
+
+    def wait_for_pipe(self, name):
+        pipe = accounts.login_code_pipe(name)
+        for _ in range(200):
+            if pipe.exists():
+                return
+            time.sleep(0.02)
+        self.fail('login code pipe never appeared')
+
+    def test_devin_login_success(self):
+        thread, result, restore = self.start('d1', label='Devin satu')
+        try:
+            self.wait_for_pipe('d1')
+            accounts.submit_login_code('d1', ' GOOD ')
+        finally:
+            self.finish(thread, restore)
+        self.assertEqual(result['code'], 0)
+        self.assertEqual(self.names(), ['d1'])
+        self.assertFalse(accounts.login_code_pipe('d1').exists())
+        self.assertTrue((accounts.devin_home('d1') / 'devin' / 'credentials.toml').is_file())
+        log = self.out.read_text()
+        self.assertIn('https://app.devin.ai/auth/cli/continue', log)
+        self.assertNotIn('GOOD', log)
+
+    def test_devin_login_bad_code_cleans_up(self):
+        thread, result, restore = self.start('d1')
+        try:
+            self.wait_for_pipe('d1')
+            accounts.submit_login_code('d1', 'BAD')
+        finally:
+            self.finish(thread, restore)
+        self.assertNotEqual(result['code'], 0)
+        self.assertFalse(accounts.devin_home('d1').exists())
+        self.assertEqual(self.names(), [])
+        self.assertNotIn('BAD', self.out.read_text().replace('Error: invalid code', ''))
+
+    def test_devin_login_timeout(self):
+        started = time.monotonic()
+        thread, result, restore = self.start('d1', timeout=1)
+        self.finish(thread, restore, limit=8)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertNotEqual(result['code'], 0)
+        self.assertFalse(accounts.devin_home('d1').exists())
+        self.assertEqual(self.names(), [])
+        self.assertIn('Login Devin dibatalkan: waktu habis', self.out.read_text())
+
+    def test_devin_login_existing_name(self):
+        home = accounts.devin_home('d1') / 'devin'
+        home.mkdir(parents=True)
+        (home / 'credentials.toml').write_text('token = 1\n')
+        accounts.save_account('devin', 'd1')
+        with self.assertRaises(ValueError):
+            accounts.login_devin('d1', devin=self.devin, timeout=1)
+        self.assertTrue((home / 'credentials.toml').is_file())
+
+    def test_submit_without_waiting_login(self):
+        with self.assertRaisesRegex(ValueError, 'Tidak ada login Devin yang menunggu kode'):
+            accounts.submit_login_code('nobody', 'X')
+
+    def test_submit_rejects_bad_code(self):
+        for code in ('a b', '', '   ', 'x' * 201):
+            with self.assertRaisesRegex(ValueError, '^Kode tidak valid$'):
+                accounts.submit_login_code('nobody', code)
 
 
 if __name__ == '__main__':
