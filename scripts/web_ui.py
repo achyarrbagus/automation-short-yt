@@ -350,6 +350,7 @@ def uploads_log(profile):
 
 _models = {}  # agent -> (time, list)
 _models_lock = threading.Lock()
+_instagram_lock = threading.Lock()  # one caption-file write + job start at a time
 
 
 def list_models(agent):
@@ -523,7 +524,7 @@ def upload_tiktok(profile, manifest, manifest_rel):
 
 
 def instagram_linked(profile):
-    return bool((profile.get('instagram') or {}).get('account_id')) and instagram.token_path(profile).exists()
+    return bool((profile.get('instagram') or {}).get('account_id')) and instagram.token_info(profile) is not None
 
 
 def instagram_info(profile):
@@ -550,16 +551,23 @@ def upload_instagram(profile, manifest, manifest_rel, caption, test):
         status = instagram_state(state).get('status')
         if status != 'failed':
             raise ValueError(f'Status Instagram video ini sudah ada ({status or "tidak terbaca"}); periksa dulu')
-    if running_job(lambda j: j['kind'] == 'upload' and j.get('manifest') == manifest_rel):
-        raise ValueError('Upload video ini sedang berjalan')
-    command = [sys.executable, '-u', 'scripts/instagram.py', 'publish', '--profile', profile['name']]
-    command += ['--dry-run'] if test else []
     if caption is not None:
         caption = str(caption)
         if not caption.strip():
             raise ValueError('Caption Instagram kosong')
         if len(caption) > instagram.CAPTION_LIMIT:
             raise ValueError(f'Caption Instagram lebih dari {instagram.CAPTION_LIMIT} karakter')
+    # Held from the running-job check to job start so two requests cannot swap captions.
+    with _instagram_lock:
+        if running_job(lambda j: j['kind'] == 'upload' and j.get('manifest') == manifest_rel):
+            raise ValueError('Upload video ini sedang berjalan')
+        return _start_instagram(profile, manifest, manifest_rel, caption, test)
+
+
+def _start_instagram(profile, manifest, manifest_rel, caption, test):
+    command = [sys.executable, '-u', 'scripts/instagram.py', 'publish', '--profile', profile['name']]
+    command += ['--dry-run'] if test else []
+    if caption is not None:
         # A file keeps the caption out of the process list.
         caption_file = manifest.with_name('instagram-caption.txt')
         caption_file.write_text(caption, encoding='utf-8')
@@ -937,6 +945,9 @@ class Handler(BaseHTTPRequestHandler):
                 if running_job(lambda j: j['kind'] == 'upload' and str(j.get('mode', '')).startswith('instagram')
                                and j.get('profile') == profile['name']):
                     raise ValueError('Publikasi Instagram masih berjalan; tunggu selesai dulu')
+                if running_job(lambda j: j['kind'] == 'auth' and j.get('platform') == 'instagram'
+                               and j.get('profile') == profile['name']):
+                    raise ValueError('Login Instagram masih berjalan; tunggu selesai dulu')
                 instagram.select_account(profile['name'], str(data.get('account_id', '')))
                 return self.send_json({'ok': True})
             if self.path == '/api/instagram/disconnect':
@@ -1423,7 +1434,7 @@ function renderStory(s,batch){
     tt.status==='sent_to_inbox'?'ok':tt.status==='failed'?'bad':'warn'));
   const igs=s.uploads['instagram-upload-state.json'], igt=s.uploads['instagram-test-state.json'];
   const igv=igView(igs,s.uploading_mode);
-  if(igv)pills.push(igs.status==='published'&&igs.permalink?el('a',{class:'pill ok',href:igs.permalink,target:'_blank',rel:'noopener'},platIco('ig'),'Instagram · tayang ',ic('ext')):
+  if(igv)pills.push(igs.status==='published'&&/^https:\/\//.test(igs.permalink||'')?el('a',{class:'pill ok',href:igs.permalink,target:'_blank',rel:'noopener'},platIco('ig'),'Instagram · tayang ',ic('ext')):
     pill('Instagram · '+igv[0],igv[1]));
   if(igt)pills.push(igt.status==='ready'?pill('Uji OK (belum tayang)','ok','check'):igt.status==='failed'?pill('Uji Instagram gagal','bad'):
     pill(s.uploading_mode==='instagram-test'?'Uji Instagram berjalan':'Uji Instagram terhenti','warn'));
@@ -1474,9 +1485,9 @@ function igView(st,mode){
 }
 function igCaption(s){
   const key=s.manifest, text=igCaps.has(key)?igCaps.get(key):s.ig_caption;
-  const count=el('span',{class:'xs muted'},text.length+'/2200');
-  const box=el('textarea',{class:'igcap',maxlength:'2200','aria-label':'Caption Instagram',spellcheck:'false',
-    oninput:e=>{igCaps.set(key,e.target.value);count.textContent=e.target.value.length+'/2200'}});
+  const count=el('span',{class:'xs muted'},[...text].length+'/2200');
+  const box=el('textarea',{class:'igcap','aria-label':'Caption Instagram',spellcheck:'false',
+    oninput:e=>{igCaps.set(key,e.target.value);count.textContent=[...e.target.value].length+'/2200'}});
   box.value=text;
   return el('details',{class:'caption igbox',open:openCaps.has(key)||null,ontoggle:e=>{e.target.open?openCaps.add(key):openCaps.delete(key)}},
     el('summary',{},'Caption Instagram'+(igCaps.has(key)&&igCaps.get(key)!==s.ig_caption?' (diubah)':'')),box,
@@ -1496,7 +1507,7 @@ async function doUpload(s,mode){
   if(mode==='instagram'||mode==='instagram-test'){
     const caption=igCaps.has(s.manifest)?igCaps.get(s.manifest):s.ig_caption, u=(current().instagram||{}).username;
     if(!caption.trim())return toast('Caption Instagram kosong');
-    if(caption.length>2200)return toast('Caption lebih dari 2200 karakter');
+    if([...caption].length>2200)return toast('Caption lebih dari 2200 karakter');
     const ask=mode==='instagram'?'Publikasikan "'+s.title+'" sebagai Reel ke @'+u+'? Ini langsung tayang publik.':
       'Uji Instagram untuk "'+s.title+'" ke @'+u+'?\n\nVideo diunggah dan diproses Instagram, tetapi TIDAK dipublikasikan. Tidak ada yang tayang.';
     if(!confirm(ask))return;

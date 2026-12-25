@@ -190,7 +190,7 @@ def save_token(path, token):
 def load_token(profile):
     try:
         return json.loads(token_path(profile).read_text(encoding='utf-8'))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):  # ValueError covers bad JSON and non-UTF-8 bytes
         return None
 
 

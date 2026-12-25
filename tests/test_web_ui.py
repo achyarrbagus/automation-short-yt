@@ -423,6 +423,21 @@ class InstagramTest(TempStoreTest):
         self.assertEqual((status, body['ok']), (200, True))
         self.assertFalse(state.exists())
 
+    def test_instagram_select_refused_during_login(self):
+        candidates = [{'account_id': 'ig-2', 'username': 'two', 'page': 'Page 2'}]
+        profiles.update('p', instagram={'account_id': None, 'username': None, 'candidates': candidates})
+        post = serve(self)
+        with self.fake_jobs({'kind': 'auth', 'platform': 'instagram', 'profile': 'p'}):
+            status, body = post('/api/instagram/select', {'profile': 'p', 'account_id': 'ig-2'})
+        self.assertEqual(status, 400)
+        self.assertIsNone(profiles.raw('p')['instagram']['account_id'])
+
+    def test_instagram_broken_token_is_not_linked(self):
+        self.token.write_bytes(b'\xff\xfe not json')
+        info = web_ui.instagram_info(profiles.load('p'))
+        self.assertFalse(info['linked'])
+        self.assertIsNone(info['expires_at'])
+
     def test_instagram_expired_token_refused(self):
         self.token.write_text(json.dumps({'access_token': IG_TOKEN, 'expires_at': web_ui.time.time() - 10}))
         with self.assertRaises(ValueError):
