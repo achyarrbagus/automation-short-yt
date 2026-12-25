@@ -228,4 +228,47 @@ def detect_limit(agent, text, now):
     pattern = LIMIT_PATTERNS.get(agent)
     if not pattern or not pattern.search(tail):
         return None
-    return _reset_time(agent, tail, now) or now + DEFAULT_RESET
+    try:
+        reset = _reset_time(agent, tail, now)
+    except (ValueError, OverflowError, OSError):  # e.g. "resets 5:99pm"; a raise would abort the fallback
+        reset = None
+    return reset or now + DEFAULT_RESET
+
+
+def _limit_line(agent, text):
+    """Short excerpt of the line holding the limit message, kept as the account's last error."""
+    tail = (text or '')[-TAIL:]
+    m = LIMIT_PATTERNS[agent].search(tail)
+    start = tail.rfind('\n', 0, m.start()) + 1
+    end = tail.find('\n', m.end())
+    return tail[start:end if end >= 0 else None].strip()[:200]
+
+
+class AllLimited(Exception):
+    """Every account of the agent is at its usage limit."""
+
+
+def run_with_fallback(agent, attempt, note, now=lambda: datetime.now(ZONE)):
+    """Run attempt(account, env_overrides) through the agent's accounts until one finishes without a limit.
+
+    attempt returns (exit code, output of that attempt). With no accounts it runs once as attempt(None, {}).
+    A non-limit failure returns its code without switching; AllLimited is raised when none is left.
+    """
+    if not list_accounts(agent, now()):
+        return attempt(None, {})[0]
+    tried = set()
+    while (account := pick(agent, exclude=tried, now=now())):
+        name = account['name']
+        tried.add(name)
+        note(f'Account: {name}')
+        code, output = attempt(account, account_env(agent, account))
+        if code == 0:
+            return 0
+        until = detect_limit(agent, output, now())
+        if not until:
+            return code
+        mark_limited(agent, name, until, _limit_line(agent, output))
+        note(f'Akun {name} kena limit sampai {until.strftime("%H:%M")}, ganti ke akun berikutnya')
+    reset = earliest_reset(agent, now())
+    raise AllLimited(f'Semua akun {agent} kena limit'
+                     + (f'; paling cepat reset {reset.astimezone(ZONE).strftime("%H:%M")}' if reset else ''))

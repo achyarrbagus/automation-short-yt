@@ -5,12 +5,14 @@ import datetime as dt
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from validate_video import validate
 from add_backsound import mix, TRACK
+import accounts
 import profiles
 import store
 
@@ -114,29 +116,64 @@ USER CONTENT REQUEST from the channel owner; it decides the topic and script:
 >>>
 If it is a complete narration script, use it as the narration, editing only for factual accuracy, the target length and the opening hook. If it is an idea, topic or outline, research it and write the script from it.{derive} It replaces the default topic choice and the rule against repeating earlier stories, but not the verification, sourcing, safety and output rules above: correct or drop claims that cannot be verified with credible sources and note each change in the story's script folder.'''
     log = out / 'production.log'
+    env = store.environ()  # settings saved in the app win over .env
+    model = args.model or (env.get('OPENCODE_MODEL', '') if args.agent == 'opencode' else '')
     with log.open('w', encoding='utf-8') as f:
-        env = store.environ()  # settings saved in the app win over .env
-        model = args.model or (env.get('OPENCODE_MODEL', '') if args.agent == 'opencode' else '')
         f.write(f'Agent: {args.agent}\nModel: {model or "default"}\n'
                 + (f'Provider: {args.provider}\n' if custom else '') + f'Profile: {profile["name"]}\n')
-        f.flush()
-        command = list(AGENTS[args.agent])
-        if custom:
-            # Drop the agent's usual credentials so they are never sent to the custom endpoint.
-            for key in ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'OPENCODE_CONFIG_CONTENT'):
-                env.pop(key, None)
-            env.update(provider_env(args.provider, custom, model))
-            if custom['type'] == 'openai':
-                model = f'custom-{args.provider}/{model}'
-        if model:
-            # claude takes the prompt after "--", so its flags go before it.
-            command = command[:-1] + ['--model', model, '--'] if args.agent == 'claude' else command + ['--model', model]
-        if profile['elevenlabs_voice_id']:
-            env['ELEVENLABS_VOICE_ID'] = profile['elevenlabs_voice_id']
-        result = subprocess.run(command + [prompt], cwd='/workspace', stdin=subprocess.DEVNULL,
-                                stdout=f, stderr=subprocess.STDOUT, env=env)
-    if result.returncode:
-        raise SystemExit(f'Production failed with {args.agent} (exit {result.returncode}); see {log}')
+    command = list(AGENTS[args.agent])
+    if custom:
+        # Drop the agent's usual credentials so they are never sent to the custom endpoint.
+        for key in ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'OPENCODE_CONFIG_CONTENT'):
+            env.pop(key, None)
+        env.update(provider_env(args.provider, custom, model))
+        if custom['type'] == 'openai':
+            model = f'custom-{args.provider}/{model}'
+    if model:
+        # claude takes the prompt after "--", so its flags go before it.
+        command = command[:-1] + ['--model', model, '--'] if args.agent == 'claude' else command + ['--model', model]
+    if profile['elevenlabs_voice_id']:
+        env['ELEVENLABS_VOICE_ID'] = profile['elevenlabs_voice_id']
+
+    def run_agent(child_env):
+        with log.open('a', encoding='utf-8') as f:
+            return subprocess.run(command + [prompt], cwd='/workspace', stdin=subprocess.DEVNULL,
+                                  stdout=f, stderr=subprocess.STDOUT, env=child_env).returncode
+
+    if custom or args.agent not in accounts.AGENTS:
+        returncode = run_agent(env)
+    else:
+        attempts = []
+
+        def note(line):
+            with log.open('a', encoding='utf-8') as f:
+                f.write(line + '\n')
+
+        def attempt(account, overrides):
+            """One agent run with an account's environment; returns its exit code and the tail of its output."""
+            if attempts:  # a retry starts from a clean batch so stale stories cannot pass validation
+                for story in out.glob('story-*'):
+                    if story.is_dir():
+                        shutil.rmtree(story)
+            attempts.append(account)
+            if account:
+                note(f'--- attempt {len(attempts)} (account {account["name"]}) ---')
+            child_env = {**env, **overrides}
+            for key, value in overrides.items():
+                if value is None:
+                    child_env.pop(key)
+            start = log.stat().st_size
+            code = run_agent(child_env)
+            with log.open('rb') as f:
+                f.seek(max(start, log.stat().st_size - 4 * accounts.TAIL))  # limit detection reads only the tail
+                return code, f.read().decode('utf-8', 'replace')
+
+        try:
+            returncode = accounts.run_with_fallback(args.agent, attempt, note)
+        except accounts.AllLimited as error:
+            raise SystemExit(str(error))
+    if returncode:
+        raise SystemExit(f'Production failed with {args.agent} (exit {returncode}); see {log}')
     manifests = [out / f'story-{i}' / 'manifest.json' for i in range(1, 2 if args.single else 4)]
     for manifest in manifests:
         data = validate(manifest)

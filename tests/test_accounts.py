@@ -147,6 +147,66 @@ class LimitTest(unittest.TestCase):
         self.assertIsNone(accounts.detect_limit('codex', 'Error: render failed', self.now))
         self.assertIsNone(accounts.detect_limit('codex', "You've hit your limit \u00b7 resets 5pm", self.now))
 
+    def test_malformed_reset_defaults_5h(self):
+        got = accounts.detect_limit('claude', "You've hit your limit \u00b7 resets 5:99pm", self.now)
+        self.assertEqual(got, self.now + timedelta(hours=5))
+
+
+class FallbackTest(AccountsTestCase):
+    def run_fallback(self, agent, results):
+        """Run with a fake attempt that returns scripted results per account name (None for no account)."""
+        calls, notes = [], []
+
+        def attempt(account, env):
+            name = account['name'] if account else None
+            calls.append((name, env))
+            return results[name]
+
+        code = accounts.run_with_fallback(agent, attempt, notes.append, now=lambda: self.now)
+        return code, calls, notes
+
+    def two_claude(self):
+        accounts.save_account('claude', 'a', token='tok-aaaaaaaa')
+        accounts.save_account('claude', 'b', token='tok-bbbbbbbb')
+
+    def limited(self, name, agent='claude'):
+        return next(a for a in accounts.list_accounts(agent, self.now) if a['name'] == name)['limited_until']
+
+    def test_no_accounts_single_attempt(self):
+        code, calls, _ = self.run_fallback('codex', {None: (3, 'boom')})
+        self.assertEqual((code, calls), (3, [(None, {})]))
+
+    def test_switch_on_limit(self):
+        self.two_claude()
+        code, calls, notes = self.run_fallback('claude', {'a': (1, "You've hit your limit \u00b7 resets 5pm"),
+                                                          'b': (0, '')})
+        self.assertEqual(code, 0)
+        self.assertEqual([name for name, _ in calls], ['a', 'b'])
+        self.assertEqual(calls[1][1]['CLAUDE_CODE_OAUTH_TOKEN'], 'tok-bbbbbbbb')
+        self.assertIsNotNone(self.limited('a'))
+        self.assertIn('Account: b', notes)
+        self.assertTrue(any(n.startswith('Akun a kena limit sampai ') for n in notes))
+
+    def test_non_limit_failure_no_switch(self):
+        self.two_claude()
+        code, calls, _ = self.run_fallback('claude', {'a': (1, 'render failed'), 'b': (0, '')})
+        self.assertEqual(code, 1)
+        self.assertEqual([name for name, _ in calls], ['a'])
+        self.assertIsNone(self.limited('a'))
+
+    def test_all_limited(self):
+        self.two_claude()
+        limit = (1, "You've hit your limit \u00b7 resets 5pm")
+        with self.assertRaises(accounts.AllLimited) as caught:
+            self.run_fallback('claude', {'a': limit, 'b': limit})
+        self.assertTrue(str(caught.exception).startswith('Semua akun claude kena limit'))
+
+    def test_skips_already_limited(self):
+        self.two_claude()
+        accounts.mark_limited('claude', 'a', self.now + timedelta(hours=1), 'x')
+        _, calls, _ = self.run_fallback('claude', {'a': (0, ''), 'b': (0, '')})
+        self.assertEqual(calls[0][0], 'b')
+
 
 if __name__ == '__main__':
     unittest.main()
