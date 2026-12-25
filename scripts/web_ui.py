@@ -39,6 +39,7 @@ from validate_video import validate  # noqa: E402
 import profiles  # noqa: E402
 import store  # noqa: E402
 import accounts  # noqa: E402
+import order  # noqa: E402
 import tiktok  # noqa: E402
 import scheduler as daily  # noqa: E402
 
@@ -262,10 +263,14 @@ def batches(profile):
                 status = 'running'
             else:
                 status = 'stopped'
+        # A UI job in automatic mode only knows 'otomatis'; the log says which provider ran.
+        agent = (job or {}).get('agent')
+        if agent in (None, '', 'otomatis'):
+            agent = agent_from_log(log) or agent
         result.append({
             'path': r, 'name': d.name if d.name.startswith('batch-') else r,
             'archived': r.startswith('outputs/archive-'),
-            'agent': (job or {}).get('agent') or agent_from_log(log),
+            'agent': agent,
             'model': (job or {}).get('model') or model_from_log(log),
             'started': (job or {}).get('started'),
             'updated': dt.datetime.fromtimestamp(last, ZONE).isoformat(timespec='seconds'),
@@ -287,12 +292,27 @@ def own_files(d):
             yield p
 
 
+# run_daily's automatic mode writes `Provider: <name> (<model or default>)` before each row it tries.
+PROVIDER_LINE = re.compile(r'^Provider: (\S+ \(.+\))$', re.M)
+
+
 def agent_from_log(log):
+    """The agent of a manual run; for an automatic run the provider that ran last, else 'otomatis'."""
     try:
-        first = log.open(encoding='utf-8').readline()
+        with log.open(encoding='utf-8', errors='replace') as f:
+            first = f.readline()
     except OSError:
         return None
-    return first.split(':', 1)[1].strip() if first.startswith('Agent:') else None
+    if not first.startswith('Agent:'):
+        return None
+    agent = first.split(':', 1)[1].strip()
+    if agent != 'otomatis':
+        return agent
+    key = ('provider', str(log), log.stat().st_mtime, log.stat().st_size)
+    if key not in _cache:
+        found = PROVIDER_LINE.findall(log.read_text(encoding='utf-8', errors='replace'))
+        _cache[key] = found[-1] if found else agent
+    return _cache[key]
 
 
 def model_from_log(log):
@@ -383,7 +403,7 @@ def scheduler_info(profile):
     auto = [p for p in profiles.all_profiles() if p['auto']]
     last = read_json(profile['outputs'] / 'scheduler-state.json') or {}
     return {'state': 'running' if scheduler_enabled() else 'stopped', 'here': SCHEDULER_HERE, 'current': daily.current,
-            'last': last, 'agent': store.setting('AUTOMATION_AGENT', 'codex'),
+            'last': last, 'order': ' → '.join(map(order.label, order.load()[0])),
             'auto': profile['auto'], 'hour': int(profile['hour']), 'minute': int(profile['minute']),
             'due_now': due_now(profile), 'auto_profiles': [p['label'] for p in auto],
             'runs_immediately': [p['label'] for p in auto if due_now(p)]}
@@ -399,11 +419,17 @@ def scheduler_action(action):
 # ---------- actions ----------
 
 def generate(profile, agent, count, request='', model=''):
+    """agent: a built-in agent, 'provider:<name>', or 'auto' to follow the saved provider order."""
     agent, model = str(agent or ''), str(model or '').strip()
     provider = agent.split(':', 1)[1] if agent.startswith('provider:') else None
-    if not (provider or agent in AGENTS) or count not in (1, 3):
+    auto = agent == 'auto'
+    if not (provider or auto or agent in AGENTS) or count not in (1, 3):
         raise ValueError('Agent atau jumlah tidak valid')
-    if provider:
+    if auto:
+        if model:
+            raise ValueError('Mode otomatis memakai model dari urutan provider')
+        agent = 'otomatis'
+    elif provider:
         custom = store.provider(provider)
         model = model or custom['models'][0]
         if model not in custom['models']:
@@ -419,7 +445,8 @@ def generate(profile, agent, count, request='', model=''):
     batch = f'ui-{provider or agent}-{stamp:%H%M%S}'
     batch_dir = profile['outputs'] / stamp.date().isoformat() / f'batch-{batch}'
     command = [sys.executable, '-u', 'scripts/run_daily.py', '--date', stamp.date().isoformat(), '--profile', profile['name'],
-               '--batch', batch] + (['--provider', provider] if provider else ['--agent', agent])
+               '--batch', batch]
+    command += ['--provider', provider] if provider else [] if auto else ['--agent', agent]
     command += (['--model', model] if model else []) + (['--single'] if count == 1 else [])
     if request:
         # A file keeps the text out of the process list and records it next to the result.
@@ -524,6 +551,17 @@ def save_settings(values):
     if agent and agent not in AGENTS:
         raise ValueError('Agent tidak valid')
     store.save_settings(values)
+
+
+def order_info():
+    """order.describe(); 'default' is also true while no order was ever saved."""
+    info = order.describe()
+    return {**info, 'default': info['default'] or order.KEY not in store.saved()}
+
+
+def save_order(rows):
+    order.save(rows)
+    return order_info()
 
 
 def delete_profile(profile):
@@ -673,11 +711,12 @@ class Handler(BaseHTTPRequestHandler):
                                    'providers': provider_list(), 'profiles': profile_list(), 'profile': profile['name'], 'categories': CATEGORIES,
                                    'tiktok_app': bool(tiktok.env('TIKTOK_CLIENT_KEY') and tiktok.env('TIKTOK_CLIENT_SECRET')),
                                    'batches': batches(profile), 'uploads': uploads_log(profile),
-                                   'scheduler': scheduler_info(profile), 'accounts': accounts.describe()})
+                                   'scheduler': scheduler_info(profile), 'accounts': accounts.describe(),
+                                   'order': order_info()})
         if url.path == '/api/settings':
             return self.send_json({'ok': True, 'settings': store.describe(), 'agents': AGENTS,
                                    'providers': store.describe_providers(), 'provider_types': store.PROVIDER_TYPES,
-                                   'redirect': tiktok.redirect_uri(), 'accounts': accounts.describe(),
+                                   'redirect': tiktok.redirect_uri(), 'accounts': accounts.describe(), 'order': order_info(),
                                    'account_login': account_login_status()})
         if url.path == '/api/models':
             try:
@@ -724,6 +763,11 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/api/account/clear-limit':
                 accounts.clear_limit(str(data.get('agent', '')), str(data.get('name', '')))
                 return self.send_json({'ok': True})
+            if self.path == '/api/order/save':
+                return self.send_json({'ok': True, 'order': save_order(data.get('rows'))})
+            if self.path == '/api/order/clear-limit':
+                order.clear(str(data.get('kind', '')), str(data.get('name', '')))
+                return self.send_json({'ok': True, 'order': order_info()})
             if self.path == '/api/account/login':
                 start_account_login(data)
                 return self.send_json({'ok': True})
@@ -997,7 +1041,7 @@ code{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--chip
     <div class="make">
       <label class="field">Agent<select id="agent"></select><span class="xs" id="acctHint"></span></label>
       <label class="field">Jumlah<select id="count"><option value="1">1 video (pratinjau)</option><option value="3">3 video (paket harian)</option></select></label>
-      <label class="field wide">Model<select id="model"></select></label>
+      <label class="field wide" id="modelField">Model<select id="model"></select></label>
     </div>
     <label class="field req">Prompt / naskah (opsional)<textarea id="request" rows="4" maxlength="8000" placeholder="Kosong = agent memilih berita sesuai niche channel. Isi ide, topik, poin-poin, atau naskah narasi lengkap."></textarea><span class="xs">Fakta tetap dicek ke sumber; klaim yang tidak terverifikasi diperbaiki atau dibuang.</span></label>
     <button class="primary" id="go" style="width:100%">Buat video</button>
@@ -1143,7 +1187,7 @@ function renderScheduler(s){
     el('div',{class:'switch-row'},el('div',{},el('div',{class:'t'},p.label+' ikut otomatis'),
         el('div',{class:'d'},s.auto?`Produksi 3 video tiap hari ${hhmm(s)} WIB, lalu upload terjadwal.`:p.authorized?'Manual: video hanya dibuat saat kamu klik Buat video.':'Login YouTube dulu untuk mengaktifkan.')),
       sw(s.auto,()=>setAuto(!s.auto),!s.auto&&!p.authorized,'Channel otomatis')),
-    el('dl',{class:'facts'},el('dt',{},'Agent'),el('dd',{},s.agent),
+    el('dl',{class:'facts'},el('dt',{},'Urutan'),el('dd',{},s.order),
       el('dt',{},'Channel otomatis'),el('dd',{},s.auto_profiles.join(', ')||'tidak ada'),
       el('dt',{},'Terakhir'),el('dd',{},last)),
     s.here?null:el('div',{class:'alert bad'},'Scheduler sudah berjalan di instance app lain pada folder ini; instance ini tidak menjalankannya.'),
@@ -1235,7 +1279,7 @@ function render(){
   const ak=state.agents.join()+'|'+provs.map(p=>p.name+p.label+p.type+p.models.join('/')).join();
   if(agentSel.dataset.k!==ak){
     const prev=agentSel.value;agentSel.dataset.k=ak;
-    put(agentSel,state.agents.map(a=>el('option',{value:a},a)),provs.length?el('optgroup',{label:'Provider custom'},
+    put(agentSel,el('option',{value:'auto'},'Otomatis (ikut urutan)'),state.agents.map(a=>el('option',{value:a},a)),provs.length?el('optgroup',{label:'Provider custom'},
       provs.map(p=>el('option',{value:'provider:'+p.name},p.label+' · '+(p.type==='openai'?'OpenAI':'Claude API')))):null);
     if([...agentSel.options].some(o=>o.value===prev))agentSel.value=prev;
     Object.keys(models).filter(k=>k.startsWith('provider:')).forEach(k=>delete models[k]);
@@ -1292,7 +1336,7 @@ $('#addForm').onsubmit=async e=>{
     const r=await post('/api/profile/create',body);$('#addDlg').close();e.target.reset();
     profile=r.profile;try{localStorage.setItem('profile',profile)}catch(_){}state=null;await refresh();
     toast('Channel dibuat. Login YouTube dari kartu channel saat siap.')}catch(err){toast(err.message)}};
-const SET_GROUPS=[['TikTok',['TIKTOK_CLIENT_KEY','TIKTOK_CLIENT_SECRET']],['ElevenLabs',['ELEVENLABS_API_KEY','ELEVENLABS_VOICE_ID','ELEVENLABS_MODEL_ID']],['Produksi',['AUTOMATION_AGENT']]];
+const SET_GROUPS=[['TikTok',['TIKTOK_CLIENT_KEY','TIKTOK_CLIENT_SECRET']],['ElevenLabs',['ELEVENLABS_API_KEY','ELEVENLABS_VOICE_ID','ELEVENLABS_MODEL_ID']]];
 let settings=null, cleared=new Set();
 async function openSettings(){
   try{const r=await fetch('/api/settings');settings=await r.json();if(!settings.ok)throw new Error(settings.error||'Gagal')}catch(e){return toast(e.message)}
@@ -1301,8 +1345,7 @@ async function openSettings(){
   const src=s=>s.source==='app'?pill('tersimpan','ok'):s.source==='env'?pill('dari .env'):pill('kosong','warn');
   const field=s=>{
     // Secrets never come back from the server: an empty box keeps the saved value.
-    const input=s.key==='AUTOMATION_AGENT'?el('select',{name:s.key,'aria-label':s.label},el('option',{value:''},'ikut .env ('+(s.fallback||'codex')+')'),settings.agents.map(a=>el('option',{value:a},a))):
-      el('input',{name:s.key,type:s.secret?'password':'text',autocomplete:'off',spellcheck:'false','aria-label':s.label,
+    const input=el('input',{name:s.key,type:s.secret?'password':'text',autocomplete:'off',spellcheck:'false','aria-label':s.label,
         placeholder:s.secret?(s.hint?s.hint+' · isi untuk mengganti':'belum diisi'):(s.fallback?'.env: '+s.fallback:'')});
     if(!s.secret)input.value=s.value||'';
     const clear=s.secret&&s.source==='app'?el('button',{type:'button',class:'sm ghost danger',onclick:e=>{cleared.add(s.key);input.value='';input.placeholder='dihapus saat disimpan';e.currentTarget.remove()}},'Hapus'):null;
@@ -1310,8 +1353,9 @@ async function openSettings(){
   };
   put($('#setBody'),SET_GROUPS.map(([g,keys])=>el('fieldset',{},el('legend',{},g),keys.map(k=>field(by[k])),
     g==='TikTok'?el('div',{class:'xs muted'},'Redirect URI di app TikTok: ',el('code',{},settings.redirect)):null)),
-    el('fieldset',{id:'provBox'}),el('fieldset',{id:'acctBox'}));
-  renderProviders();renderAccounts();
+    el('fieldset',{id:'provBox'}),el('fieldset',{id:'orderBox'}),el('fieldset',{id:'acctBox'}));
+  orderDraft=null;
+  renderProviders();renderOrder();renderAccounts();
   $('#setDlg').showModal();
 }
 const URL_HINT={openai:'https://api.example.com/v1',anthropic:'https://api.example.com (tanpa /v1)'};
@@ -1327,13 +1371,13 @@ function renderProviders(){
   const lbl=(t,i)=>el('label',{class:'field'},t,i);
   const edit=p=>{f.name.value=p.name;f.name.readOnly=true;f.label.value=p.label;f.type.value=p.type;f.type.onchange();f.base_url.value=p.base_url;
     f.api_key.value='';f.api_key.placeholder=(p.key_hint||'tanpa key')+' · isi untuk mengganti';f.models.value=p.models.join(', ');f.name.focus()};
-  const reload=async msg=>{const r=await fetch('/api/settings');settings=await r.json();renderProviders();toast(msg);refresh()};
+  const reload=async msg=>{const r=await fetch('/api/settings');settings=await r.json();renderProviders();renderOrder();toast(msg);refresh()};
   const save=async()=>{try{await post('/api/provider/save',{name:f.name.value.trim(),label:f.label.value.trim(),type:f.type.value,
     base_url:f.base_url.value.trim(),api_key:f.api_key.value.trim(),models:f.models.value});await reload('Provider disimpan')}catch(e){toast(e.message)}};
   const del=async p=>{if(!confirm('Hapus provider '+p.label+'? API key-nya ikut terhapus.'))return;
     try{await post('/api/provider/delete',{name:p.name});await reload('Provider dihapus')}catch(e){toast(e.message)}};
   put($('#provBox'),el('legend',{},'Provider custom'),
-    el('div',{class:'xs muted'},'Format Claude API dijalankan lewat Claude Code, format OpenAI lewat opencode. Pilih provider di kolom Agent saat membuat video.'),
+    el('div',{class:'xs muted'},'Format Claude API dijalankan lewat Claude Code, format OpenAI lewat opencode. Pilih provider di kolom Agent saat membuat video, atau masukkan ke Urutan provider.'),
     settings.providers.map(p=>el('div',{class:'prov'},
       el('div',{},el('b',{},p.label),' ',pill(types[p.type]||p.type),el('div',{class:'xs muted'},p.base_url+' · '+p.models.join(', ')+(p.key_hint?' · key '+p.key_hint:' · tanpa key'))),
       el('div',{class:'set-row'},el('button',{type:'button',class:'sm',onclick:()=>edit(p)},'Ubah'),
@@ -1344,11 +1388,62 @@ function renderProviders(){
       el('div',{class:'set-row'},el('button',{type:'button',class:'sm primary',onclick:save},'Simpan provider'),
         el('button',{type:'button',class:'sm ghost',onclick:renderProviders},'Kosongkan'))));
 }
+let orderDraft=null;  // rows being edited in Urutan provider; null = take the saved order
+const orderRow=r=>({kind:r.kind,name:r.name,model:r.model});
+const sameRow=(a,b)=>a.kind===b.kind&&a.name===b.name;
+function renderOrder(){
+  // Order buttons edit a draft; only "Simpan urutan" stores it. Model lists come from the same source as Buat video.
+  const o=settings.order,provs=settings.providers,saved=o.rows.map(orderRow);
+  orderDraft=(orderDraft||saved).filter(r=>r.kind==='agent'||provs.some(p=>p.name===r.name));
+  const dirty=JSON.stringify(orderDraft)!==JSON.stringify(saved);
+  const provOf=r=>provs.find(p=>p.name===r.name);
+  const status=r=>{const s=o.rows.find(x=>sameRow(x,r));if(!s)return pill('belum disimpan');
+    return s.state==='siap'?pill('siap','ok'):s.state==='limit'?pill('limit sampai '+s.until,'warn'):pill('tidak bisa dipakai: '+s.reason,'bad')};
+  // Reset limit for rows with one mark of their own: opencode, custom providers, and Codex while it has no saved account (host login).
+  const ownMark=r=>r.kind==='provider'||r.name==='opencode'||(r.name==='codex'&&!settings.accounts.codex.length);
+  const limited=r=>(o.rows.find(x=>sameRow(x,r))||{}).state==='limit';
+  const reloadOrder=async msg=>{const r=await fetch('/api/settings');const j=await r.json();if(!j.ok)throw new Error(j.error||'Gagal');
+    settings=j;renderOrder();toast(msg);refresh()};
+  const reset=async r=>{try{
+    if(r.kind==='agent'&&r.name==='codex')await post('/api/account/clear-limit',{agent:'codex',name:'host'});
+    else await post('/api/order/clear-limit',{kind:r.kind,name:r.name});
+    await reloadOrder('Limit '+r.name+' direset')}catch(e){toast(e.message)}};
+  const move=(i,d)=>{[orderDraft[i],orderDraft[i+d]]=[orderDraft[i+d],orderDraft[i]];renderOrder()};
+  const modelSel=r=>{const sel=el('select',{'aria-label':'Model '+r.name});
+    const fill=list=>{const opts=r.model&&!list.includes(r.model)?[r.model,...list]:list;
+      put(sel,el('option',{value:''},r.kind==='provider'&&list.length?'default ('+list[0]+')':'default'),opts.map(m=>el('option',{value:m},m)));
+      sel.value=r.model};
+    sel.onchange=()=>{r.model=sel.value;renderOrder()};
+    if(r.kind==='provider')fill((provOf(r)||{}).models||[]);
+    else if(models[r.name])fill(models[r.name]);
+    else{fill([]);fetchModels(r.name).then(list=>{if(sel.isConnected)fill(list)})}
+    return sel};
+  const choices=[...settings.agents.map(a=>({kind:'agent',name:a,label:a})),
+    ...provs.map(p=>({kind:'provider',name:p.name,label:p.label+' · provider custom'}))].filter(c=>!orderDraft.some(r=>sameRow(r,c)));
+  const addSel=el('select',{'aria-label':'Provider untuk ditambahkan'},choices.map((c,i)=>el('option',{value:i},c.label)));
+  const add=()=>{const c=choices[+addSel.value];orderDraft.push({kind:c.kind,name:c.name,model:''});renderOrder()};
+  const save=async()=>{try{const j=await post('/api/order/save',{rows:orderDraft});settings.order=j.order;orderDraft=null;
+    renderOrder();toast('Urutan provider disimpan');refresh()}catch(e){toast(e.message)}};
+  put($('#orderBox'),el('legend',{},'Urutan provider'),
+    el('div',{class:'xs muted'},'Scheduler dan pilihan "Otomatis (ikut urutan)" di Buat video mulai dari baris teratas yang siap, dan pindah ke baris berikutnya hanya kalau baris itu kena limit. Agent atau provider yang dipilih langsung hanya memakai dirinya sendiri. Provider custom memakai API key berbayar per pemakaian.'),
+    o.default&&!dirty?el('div',{class:'alert warn'},'Urutan bawaan (belum disimpan)'):null,
+    orderDraft.map((r,i)=>el('div',{class:'prov'},
+      el('div',{},el('b',{},r.kind==='provider'?(provOf(r)||{}).label||r.name:r.name),' ',status(r),
+        el('div',{class:'xs muted'},(i+1)+'. '+r.name+' ('+(r.model||'default')+')'+(r.kind==='provider'?' · provider custom':''))),
+      el('div',{class:'set-row'},modelSel(r),
+        el('button',{type:'button',class:'sm ghost','aria-label':'Naikkan '+r.name,disabled:i<1,onclick:()=>move(i,-1)},'▲'),
+        el('button',{type:'button',class:'sm ghost','aria-label':'Turunkan '+r.name,disabled:i===orderDraft.length-1,onclick:()=>move(i,1)},'▼'),
+        limited(r)&&ownMark(r)?el('button',{type:'button',class:'sm',onclick:()=>reset(r)},'Reset limit'):null,
+        el('button',{type:'button',class:'sm ghost danger',onclick:()=>{orderDraft.splice(i,1);renderOrder()}},'Hapus')))),
+    choices.length?el('div',{class:'set-row'},addSel,el('button',{type:'button',class:'sm',onclick:add},'Tambah')):null,
+    dirty?el('div',{class:'xs warn'},'Ada perubahan yang belum disimpan'):null,
+    el('div',{class:'set-row'},el('button',{type:'button',class:'sm primary',onclick:save},'Simpan urutan')));
+}
 const ACCT_AGENTS={codex:'Codex',claude:'Claude',devin:'Devin'};
 function renderAccounts(){
   // Account buttons save on their own, like the provider ones; tokens only ever come back as a hint.
   const acc=settings.accounts,login=settings.account_login,running=!!login&&login.status==='running';
-  const reload=async msg=>{const r=await fetch('/api/settings');settings=await r.json();renderAccounts();if(msg)toast(msg);refresh()};
+  const reload=async msg=>{const r=await fetch('/api/settings');settings=await r.json();renderAccounts();renderOrder();if(msg)toast(msg);refresh()};
   const act=async(path,body,msg)=>{try{await post('/api/account/'+path,body);await reload(msg)}catch(e){toast(e.message)}};
   const inp=(label,attrs)=>el('input',{autocomplete:'off',spellcheck:'false','aria-label':label,...attrs});
   const lbl=(t,i)=>el('label',{class:'field'},t,i);
@@ -1396,7 +1491,7 @@ function renderAccounts(){
       el('div',{class:'set-row'},el('button',{type:'button',class:'sm primary',onclick:()=>
         act('save',{agent:'claude',name:cl.name.value.trim(),label:cl.label.value.trim(),token:cl.token.value.trim()},'Akun Claude disimpan')},'Simpan akun Claude'))),
     el('b',{class:'small'},'Devin'),
-    acc.devin.length?rows('devin'):el('div',{class:'xs muted'},'Belum ada akun Devin; Devin dipakai otomatis saat semua akun Codex/Claude kena limit'),
+    acc.devin.length?rows('devin'):el('div',{class:'xs muted'},'Belum ada akun Devin; tambahkan akun lalu masukkan Devin ke Urutan provider atau pilih Devin saat membuat video'),
     el('div',{class:'prov-form'},el('div',{class:'two'},lbl('Nama',dv.name),lbl('Label',dv.label)),loginBox('devin'),
       el('div',{class:'set-row'},el('button',{type:'button',class:'sm primary',disabled:running,onclick:()=>startLogin('devin',dv)},'Login akun Devin'))));
   // While a login runs, poll; re-render only when the login or the accounts change so typed fields survive.
@@ -1414,7 +1509,10 @@ function renderAccounts(){
   if(running)renderAccounts.poll=setTimeout(poll,3000);
 }
 function acctHint(){
-  // Which account the chosen agent starts with; codex/claude/devin only (not opencode or custom providers).
+  // Automatic mode: the first usable row of the order. Otherwise which account the chosen agent starts with
+  // (codex/claude/devin only, not opencode or custom providers).
+  if($('#agent').value==='auto'){const first=(state.order||{}).first;
+    return put($('#acctHint'),first?el('span',{class:'muted'},'Mulai dengan: '+first):el('span',{class:'warn'},'Semua provider kena limit'))}
   const list=(state.accounts||{})[$('#agent').value]||[],free=list.find(a=>!a.limited_until);
   put($('#acctHint'),!list.length?null:free?el('span',{class:'muted'},'Akun: '+free.label):
     el('span',{class:'warn'},'Semua akun kena limit sampai '+
@@ -1424,19 +1522,26 @@ $('#settings').onclick=openSettings;
 $('#setCancel').onclick=()=>$('#setDlg').close();
 $('#setForm').onsubmit=async e=>{
   e.preventDefault();const values={};
-  for(const s of settings.settings){const v=e.target.elements[s.key].value.trim();
+  for(const s of settings.settings){const input=e.target.elements[s.key];if(!input)continue;const v=input.value.trim();
     if(!s.secret)values[s.key]=v;else if(v)values[s.key]=v;else if(cleared.has(s.key))values[s.key]=null}
   try{await post('/api/settings',{values});$('#setDlg').close();toast('Pengaturan disimpan');refresh()}catch(err){toast(err.message)}};
 $('#profile').onchange=e=>{profile=e.target.value;try{localStorage.setItem('profile',profile)}catch(_){}openVideos.clear();state=null;refresh()};
 const models={};  // agent -> model list, fetched once per page
 const lastModel=a=>{try{return localStorage.getItem('model:'+a)||''}catch(e){return ''}};
+const modelReq={};  // agent -> pending request, so several selects share one fetch
+function fetchModels(agent){
+  if(models[agent])return Promise.resolve(models[agent]);
+  return modelReq[agent]||(modelReq[agent]=fetch('/api/models?agent='+encodeURIComponent(agent)).then(r=>r.json())
+    .then(j=>{if(!j.ok)throw new Error(j.error||'Gagal memuat model');if(j.models.length)models[agent]=j.models;return j.models})
+    .catch(e=>{toast(e.message);return []}).finally(()=>delete modelReq[agent]));
+}
 async function loadModels(){
   const agent=$('#agent').value,sel=$('#model');
-  if(!agent||sel.dataset.for===agent)return;
+  // Automatic mode takes each row's model from the order.
+  $('#modelField').hidden=agent==='auto';
+  if(!agent||agent==='auto'||sel.dataset.for===agent)return;
   sel.dataset.for=agent;sel.disabled=true;put(sel,el('option',{value:''},'Memuat daftar model…'));
-  let list=models[agent];
-  if(!list){try{const r=await fetch('/api/models?agent='+encodeURIComponent(agent));const j=await r.json();
-    if(!j.ok)throw new Error(j.error||'Gagal memuat model');list=j.models;if(list.length)models[agent]=list}catch(e){list=[];toast(e.message)}}
+  const list=await fetchModels(agent);
   if($('#agent').value!==agent)return;
   // A custom provider has no default of its own, so its first model is preselected.
   put(sel,agent.startsWith('provider:')?null:el('option',{value:''},'Default '+agent),list.map(m=>el('option',{value:m},m)));
@@ -1445,7 +1550,7 @@ async function loadModels(){
 }
 $('#agent').onchange=()=>{loadModels();acctHint()};
 $('#model').onchange=e=>{try{localStorage.setItem('model:'+$('#agent').value,e.target.value)}catch(_){}};
-$('#go').onclick=async()=>{const agent=$('#agent').value,model=$('#model').value,count=+$('#count').value,request=$('#request').value.trim();
+$('#go').onclick=async()=>{const agent=$('#agent').value,model=agent==='auto'?'':$('#model').value,count=+$('#count').value,request=$('#request').value.trim();
   const who=$('#agent').selectedOptions[0]?.textContent||agent;
   if(!confirm('Buat '+count+' video untuk '+current().label+' dengan '+who+(model?' ('+model+')':'')+(request?' dari prompt kamu':'')+'? Memakai kuota agent dan kredit ElevenLabs.'))return;
   try{await post('/api/generate',{agent,model,count,request});$('#request').value='';toast('Produksi dimulai');refresh()}catch(e){toast(e.message)}};
