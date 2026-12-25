@@ -33,6 +33,7 @@ DEFAULTS = {
     'hour': 8,
     'minute': 0,
     'tiktok': None,
+    'instagram': None,
 }
 
 
