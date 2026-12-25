@@ -9,11 +9,19 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+DELIVERY_SETTINGS = {
+    'hook': {'stability': 0.35, 'similarity_boost': 0.75, 'style': 0.15, 'speed': 1.05},
+    'news': {'stability': 0.50, 'similarity_boost': 0.75, 'style': 0.10, 'speed': 1.0},
+    'serious': {'stability': 0.65, 'similarity_boost': 0.75, 'style': 0.0, 'speed': 0.95},
+    'closing': {'stability': 0.45, 'similarity_boost': 0.75, 'style': 0.10, 'speed': 1.0},
+}
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('text', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--delivery', choices=DELIVERY_SETTINGS, help='Delivery preset for eleven_multilingual_v2')
     args = parser.parse_args()
     key = os.environ.get('ELEVENLABS_API_KEY', '')
     voice = os.environ.get('ELEVENLABS_VOICE_ID', '')
@@ -23,7 +31,13 @@ def main():
     if not text:
         parser.error('Input text is empty')
     url = 'https://api.elevenlabs.io/v1/text-to-speech/' + urllib.parse.quote(voice, safe='')
-    body = json.dumps({'text': text, 'model_id': os.environ.get('ELEVENLABS_MODEL_ID', 'eleven_multilingual_v2')}).encode()
+    model = os.environ.get('ELEVENLABS_MODEL_ID', 'eleven_multilingual_v2')
+    payload = {'text': text, 'model_id': model}
+    if args.delivery:
+        if model != 'eleven_multilingual_v2':
+            parser.error('--delivery presets currently require ELEVENLABS_MODEL_ID=eleven_multilingual_v2')
+        payload['voice_settings'] = DELIVERY_SETTINGS[args.delivery]
+    body = json.dumps(payload).encode()
     req = urllib.request.Request(url, data=body, headers={'xi-api-key': key, 'Content-Type': 'application/json', 'Accept': 'audio/mpeg'})
     try:
         with urllib.request.urlopen(req, timeout=120) as response:

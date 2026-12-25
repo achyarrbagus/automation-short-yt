@@ -1202,6 +1202,7 @@ code{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--chip
   <div class="brand"><div class="logo" data-i="film"></div><div><h1>Studio Berita</h1><small>Produksi video pendek multi-channel</small></div></div>
   <div class="top-actions">
     <label class="chan"><span class="muted xs">Channel</span><select id="profile" aria-label="Pilih channel"></select></label>
+    <button id="editProfile" disabled>Edit profil</button>
     <button id="add"><span data-i="plus"></span>Channel</button>
     <button id="settings" aria-label="Pengaturan"><span data-i="gear"></span>Pengaturan</button>
     <span class="clock" id="clock"></span>
@@ -1351,7 +1352,7 @@ function renderChannel(){
       el('div',{style:'min-width:0'},el('div',{class:'eyebrow'},'Channel aktif'),el('h2',{},p.label),
         el('div',{class:'niche'},p.topic+' · '+p.language),
         el('div',{class:'row'},s.auto?pill('Otomatis · '+hhmm(s)+' WIB','ok','clock'):pill('Manual','',null),
-          el('button',{class:'ghost sm',onclick:()=>openEdit(p)},'Ubah'),
+          el('button',{class:'ghost sm',onclick:()=>openEdit(p)},'Edit profil channel'),
           !p.authorized&&!t.linked&&!igKnown&&!busy?el('button',{class:'ghost sm danger',onclick:()=>delProfile(p)},'Hapus profile'):null))),
     el('div',{class:'platforms'},yt,tt,igCard)));
 }
@@ -1527,6 +1528,7 @@ function render(){
   $('#clock').textContent=fmtTime(state.now)+' WIB';
   const cat=$('#catSel');
   if(!cat.options.length){Object.entries(state.categories).forEach(([id,n])=>cat.append(el('option',{value:id},n+' ('+id+')')));cat.value='28'}
+  $('#editProfile').disabled=!state.profile;
   if(!state.profile){put($('#profile'),el('option',{},'—'));return renderEmpty()}
   $('#controls').hidden=false;
   const sel=$('#profile');
@@ -1588,6 +1590,7 @@ function openForm(p){
 }
 const openAdd=()=>openForm(null), openEdit=p=>openForm(p);
 $('#add').onclick=openAdd;
+$('#editProfile').onclick=()=>{if(state&&state.profile)openEdit(current())};
 $('#addCancel').onclick=()=>$('#addDlg').close();
 $('#addForm').onsubmit=async e=>{
   e.preventDefault();const f=Object.fromEntries(new FormData(e.target));
