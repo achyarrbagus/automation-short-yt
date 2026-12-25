@@ -38,6 +38,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from validate_video import validate  # noqa: E402
 import profiles  # noqa: E402
 import store  # noqa: E402
+import accounts  # noqa: E402
 import tiktok  # noqa: E402
 import scheduler as daily  # noqa: E402
 
@@ -562,6 +563,45 @@ def auth_status(name, platform):
             'log': '\n'.join(lines[-4:])}
 
 
+# ---------- agent accounts ----------
+
+ANSI = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+# codex 0.180.0 `login --device-auth` prints (with colour codes), URL and code on their own indented lines:
+#   1. Open this link in your browser and sign in to your account
+#      https://auth.openai.com/codex/device
+#   2. Enter this one-time code (expires in 15 minutes)
+#      L1VC-INZ9M
+CODEX_LOGIN_URL = re.compile(r'https://auth\.openai\.com/\S+')
+CODEX_LOGIN_CODE = re.compile(r'\b[A-Z0-9]{4}-[A-Z0-9]{4,5}\b')
+
+
+def start_account_login(data):
+    name = str(data.get('name', '')).strip()
+    label = str(data.get('label', '')).strip()
+    if running_job(lambda j: j['kind'] == 'agent-login'):
+        raise ValueError('Login akun lain masih berjalan')
+    accounts.codex_home(name)  # validates the name
+    if any(a['name'] == name for a in accounts.list_accounts('codex')):
+        raise ValueError('Akun sudah ada')
+    command = [sys.executable, '-u', 'scripts/accounts.py', 'login-codex', '--name', name, '--label', label]
+    return start_job('agent-login', command, OUTPUTS / 'ui-auth' / f'codex-{name}.log', agent='codex', account=name)
+
+
+def account_login_status():
+    """Latest Codex device login; the URL and one-time code are only shown while it runs."""
+    job = next((j for j in reversed(load_jobs()) if j['kind'] == 'agent-login'), None)
+    if not job:
+        return None
+    status, _ = job_status(job)
+    text = ANSI.sub('', job_output(job))
+    running = status == 'running'
+    url = CODEX_LOGIN_URL.search(text) if running else None
+    code = CODEX_LOGIN_CODE.search(text) if running else None
+    lines = [l.strip() for l in text.splitlines() if l.strip() and not l.startswith(('$ ', EXIT_MARK))]
+    return {'status': status, 'account': job.get('account'), 'url': url.group(0) if url else None,
+            'code': code.group(0) if code else None, 'log': '\n'.join(lines[-4:])}
+
+
 def profile_list():
     return [{'name': p['name'], 'label': p['label'], 'topic': p['topic'], 'language': p['language'],
              'form': {k: p[k] for k in ('label', 'topic', 'brief', 'language', 'elevenlabs_voice_id', 'category_id',
@@ -621,11 +661,12 @@ class Handler(BaseHTTPRequestHandler):
                                    'providers': provider_list(), 'profiles': profile_list(), 'profile': profile['name'], 'categories': CATEGORIES,
                                    'tiktok_app': bool(tiktok.env('TIKTOK_CLIENT_KEY') and tiktok.env('TIKTOK_CLIENT_SECRET')),
                                    'batches': batches(profile), 'uploads': uploads_log(profile),
-                                   'scheduler': scheduler_info(profile)})
+                                   'scheduler': scheduler_info(profile), 'accounts': accounts.describe()})
         if url.path == '/api/settings':
             return self.send_json({'ok': True, 'settings': store.describe(), 'agents': AGENTS,
                                    'providers': store.describe_providers(), 'provider_types': store.PROVIDER_TYPES,
-                                   'redirect': tiktok.redirect_uri()})
+                                   'redirect': tiktok.redirect_uri(), 'accounts': accounts.describe(),
+                                   'account_login': account_login_status()})
         if url.path == '/api/models':
             try:
                 return self.send_json({'ok': True, 'models': models_for(parse_qs(url.query).get('agent', [''])[0])})
@@ -654,6 +695,25 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({'ok': True})
             if self.path == '/api/provider/delete':
                 store.delete_provider(str(data.get('name', '')))
+                return self.send_json({'ok': True})
+            if self.path == '/api/account/save':
+                accounts.save_account(str(data.get('agent', '')), str(data.get('name', '')).strip(),
+                                      str(data.get('label', '')), str(data.get('token', '')))
+                return self.send_json({'ok': True})
+            if self.path == '/api/account/delete':
+                accounts.delete_account(str(data.get('agent', '')), str(data.get('name', '')))
+                return self.send_json({'ok': True})
+            if self.path == '/api/account/reorder':
+                names = data.get('names')
+                if not isinstance(names, list):
+                    raise ValueError('Urutan akun tidak valid')
+                accounts.reorder(str(data.get('agent', '')), [str(n) for n in names])
+                return self.send_json({'ok': True})
+            if self.path == '/api/account/clear-limit':
+                accounts.clear_limit(str(data.get('agent', '')), str(data.get('name', '')))
+                return self.send_json({'ok': True})
+            if self.path == '/api/account/login':
+                start_account_login(data)
                 return self.send_json({'ok': True})
             profile = profiles.load(str(data.get('profile', '')))
             if self.path == '/api/profile/update':
@@ -804,7 +864,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
 /* form controls */
 .field{display:grid;gap:5px;font-size:12.5px;color:var(--muted);font-weight:500}
 .field select,.field input,.field textarea{width:100%;font-size:14.5px;font-weight:400;color:var(--ink)}
-.make{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px}.make .wide{grid-column:1/-1}
+.make{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px;align-items:start}.make .wide{grid-column:1/-1}
 .req{margin-bottom:12px}
 .req textarea{resize:vertical}
 .batch-req{margin:10px 18px 0;font-size:12.5px;color:var(--muted);white-space:pre-wrap;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
@@ -917,7 +977,7 @@ code{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--chip
   <section class="card">
     <div class="card-head"><h3><span data-i="spark"></span>Buat video</h3></div>
     <div class="make">
-      <label class="field">Agent<select id="agent"></select></label>
+      <label class="field">Agent<select id="agent"></select><span class="xs" id="acctHint"></span></label>
       <label class="field">Jumlah<select id="count"><option value="1">1 video (pratinjau)</option><option value="3">3 video (paket harian)</option></select></label>
       <label class="field wide">Model<select id="model"></select></label>
     </div>
@@ -1165,6 +1225,7 @@ function render(){
   }
   const running=state.batches.some(b=>b.status==='running'&&!b.archived);
   $('#go').disabled=running;put($('#go'),running?'Produksi sedang berjalan…':'Buat video');
+  acctHint();
   renderScheduler(state.scheduler);
   const live=state.batches.filter(b=>!b.archived), arch=state.batches.filter(b=>b.archived);
   $('#batchCount').textContent=live.length?live.length+' batch':'';
@@ -1231,8 +1292,8 @@ async function openSettings(){
   };
   put($('#setBody'),SET_GROUPS.map(([g,keys])=>el('fieldset',{},el('legend',{},g),keys.map(k=>field(by[k])),
     g==='TikTok'?el('div',{class:'xs muted'},'Redirect URI di app TikTok: ',el('code',{},settings.redirect)):null)),
-    el('fieldset',{id:'provBox'}));
-  renderProviders();
+    el('fieldset',{id:'provBox'}),el('fieldset',{id:'acctBox'}));
+  renderProviders();renderAccounts();
   $('#setDlg').showModal();
 }
 const URL_HINT={openai:'https://api.example.com/v1',anthropic:'https://api.example.com (tanpa /v1)'};
@@ -1265,6 +1326,67 @@ function renderProviders(){
       el('div',{class:'set-row'},el('button',{type:'button',class:'sm primary',onclick:save},'Simpan provider'),
         el('button',{type:'button',class:'sm ghost',onclick:renderProviders},'Kosongkan'))));
 }
+const ACCT_AGENTS={codex:'Codex',claude:'Claude'};
+function renderAccounts(){
+  // Account buttons save on their own, like the provider ones; tokens only ever come back as a hint.
+  const acc=settings.accounts,login=settings.account_login,running=!!login&&login.status==='running';
+  const reload=async msg=>{const r=await fetch('/api/settings');settings=await r.json();renderAccounts();if(msg)toast(msg);refresh()};
+  const act=async(path,body,msg)=>{try{await post('/api/account/'+path,body);await reload(msg)}catch(e){toast(e.message)}};
+  const inp=(label,attrs)=>el('input',{autocomplete:'off',spellcheck:'false','aria-label':label,...attrs});
+  const lbl=(t,i)=>el('label',{class:'field'},t,i);
+  const rows=agent=>{const saved=acc[agent].filter(a=>!a.implicit);
+    const move=(a,d)=>{const names=saved.map(x=>x.name),i=names.indexOf(a.name);[names[i],names[i+d]]=[names[i+d],names[i]];
+      act('reorder',{agent,names},'Urutan akun disimpan')};
+    return acc[agent].map(a=>{const i=saved.indexOf(a);return el('div',{class:'prov'},
+      el('div',{},el('b',{},a.label),' ',a.limited_until?pill('limit sampai '+a.limited_until,'warn'):pill('siap','ok'),
+        el('div',{class:'xs muted'},a.implicit?'Token atau API key dari .env, selalu dipakai terakhir':a.name+(a.hint?' · token '+a.hint:''))),
+      el('div',{class:'set-row'},
+        el('button',{type:'button',class:'sm ghost','aria-label':'Naikkan '+a.label,disabled:a.implicit||i<1,onclick:()=>move(a,-1)},'▲'),
+        el('button',{type:'button',class:'sm ghost','aria-label':'Turunkan '+a.label,disabled:a.implicit||i===saved.length-1,onclick:()=>move(a,1)},'▼'),
+        a.limited_until?el('button',{type:'button',class:'sm',onclick:()=>act('clear-limit',{agent,name:a.name},'Limit '+a.label+' direset')},'Reset limit'):null,
+        a.implicit?null:el('button',{type:'button',class:'sm ghost danger',onclick:()=>{
+          if(confirm('Hapus akun '+ACCT_AGENTS[agent]+' '+a.label+'? '+(agent==='codex'?'Login-nya ikut terhapus.':'Tokennya ikut terhapus.')))
+            act('delete',{agent,name:a.name},'Akun dihapus')}},'Hapus')))})};
+  const cx={name:inp('Nama akun Codex',{placeholder:'contoh: kerja'}),label:inp('Label akun Codex',{placeholder:'nama tampilan (opsional)'})};
+  const cl={name:inp('Nama akun Claude',{placeholder:'contoh: pribadi'}),label:inp('Label akun Claude',{placeholder:'nama tampilan (opsional)'}),
+    token:inp('Token Claude',{type:'password',autocomplete:'new-password',placeholder:'token dari claude setup-token'})};
+  const loginBox=running?el('div',{class:'auth-box wait'},
+      el('div',{},el('span',{class:'dot pulse'}),' Menunggu login Codex untuk akun '+login.account+'.'),
+      login.url?el('a',{class:'btn primary sm',href:login.url,target:'_blank',rel:'noopener'},'Buka halaman login ',ic('ext')):el('span',{class:'xs'},'Menyiapkan link login…'),
+      login.code?el('div',{},'Kode: ',el('code',{},login.code)):null):
+    login&&login.status==='failed'?el('div',{class:'auth-box fail'},el('b',{},'Login Codex '+login.account+' gagal'),login.log?el('pre',{},login.log):null):null;
+  put($('#acctBox'),el('legend',{},'Akun agent'),
+    el('div',{class:'xs muted'},'Kalau satu akun kena limit pemakaian, produksi pindah ke akun berikutnya sesuai urutan.'),
+    el('b',{class:'small'},'Codex'),
+    acc.codex.length?rows('codex'):el('div',{class:'xs muted'},'Belum ada akun; memakai ~/.codex/auth.json dari host'),
+    el('div',{class:'prov-form'},el('div',{class:'two'},lbl('Nama',cx.name),lbl('Label',cx.label)),loginBox,
+      el('div',{class:'set-row'},el('button',{type:'button',class:'sm primary',disabled:running,onclick:async()=>{
+        try{await post('/api/account/login',{name:cx.name.value.trim(),label:cx.label.value.trim()});await reload('Login Codex dimulai')}catch(e){toast(e.message)}}},'Login akun Codex'))),
+    el('b',{class:'small'},'Claude'),
+    rows('claude'),
+    el('div',{class:'prov-form'},el('div',{class:'two'},lbl('Nama',cl.name),lbl('Label',cl.label)),lbl('Token',cl.token),
+      el('div',{class:'xs muted'},'Jalankan ',el('code',{},'claude setup-token'),' di laptop lalu tempel tokennya'),
+      el('div',{class:'set-row'},el('button',{type:'button',class:'sm primary',onclick:()=>
+        act('save',{agent:'claude',name:cl.name.value.trim(),label:cl.label.value.trim(),token:cl.token.value.trim()},'Akun Claude disimpan')},'Simpan akun Claude'))));
+  // While a login runs, poll; re-render only when the login or the accounts change so typed fields survive.
+  const poll=async()=>{
+    if(!$('#setDlg').open)return;
+    try{const r=await fetch('/api/settings');const j=await r.json();if(!j.ok)throw new Error(j.error||'Gagal');
+      const key=x=>JSON.stringify([x.account_login,x.accounts]),changed=key(j)!==key(settings);
+      settings.accounts=j.accounts;settings.account_login=j.account_login;
+      if(!changed){renderAccounts.poll=setTimeout(poll,3000);return}
+      renderAccounts();
+      if(j.account_login.status!=='running'){toast(j.account_login.status==='done'?'Akun Codex ditambahkan':'Login Codex gagal');refresh()}
+    }catch(e){toast(e.message)}};
+  clearTimeout(renderAccounts.poll);
+  if(running)renderAccounts.poll=setTimeout(poll,3000);
+}
+function acctHint(){
+  // Which account the chosen agent starts with; codex/claude only (not opencode or custom providers).
+  const list=(state.accounts||{})[$('#agent').value]||[],free=list.find(a=>!a.limited_until);
+  put($('#acctHint'),!list.length?null:free?el('span',{class:'muted'},'Akun: '+free.label):
+    el('span',{class:'warn'},'Semua akun kena limit sampai '+list.map(a=>a.limited_until).sort()[0]));
+}
 $('#settings').onclick=openSettings;
 $('#setCancel').onclick=()=>$('#setDlg').close();
 $('#setForm').onsubmit=async e=>{
@@ -1288,7 +1410,7 @@ async function loadModels(){
   if(list.includes(lastModel(agent)))sel.value=lastModel(agent);
   sel.disabled=false;
 }
-$('#agent').onchange=loadModels;
+$('#agent').onchange=()=>{loadModels();acctHint()};
 $('#model').onchange=e=>{try{localStorage.setItem('model:'+$('#agent').value,e.target.value)}catch(_){}};
 $('#go').onclick=async()=>{const agent=$('#agent').value,model=$('#model').value,count=+$('#count').value,request=$('#request').value.trim();
   const who=$('#agent').selectedOptions[0]?.textContent||agent;
