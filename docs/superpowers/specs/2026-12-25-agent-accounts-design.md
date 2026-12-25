@@ -82,9 +82,10 @@ returning the first account in order whose `limited_until` is empty or past.
   the read-only mount exactly as today (one attempt, no fallback), and the UI suggests adding an account.
   Once at least one account exists, the mount is not used.
 - Claude: tokens from `claude setup-token` are long-lived and do not rotate, so sharing is safe. The token
-  already in the environment (`CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`) stays in the rotation as an
-  implicit last account, shown in the UI as "dari .env" (not reorderable, not deletable from the UI). It
-  is tried after every saved account and its limit mark is stored under the reserved name `env`.
+  already in the environment (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, or `ANTHROPIC_AUTH_TOKEN` for a
+  gateway with `ANTHROPIC_BASE_URL`) stays in the rotation as an implicit last account, shown in the UI as
+  "dari .env" (not reorderable, not deletable from the UI). It is tried after every saved account and its
+  limit mark is stored under the reserved name `env`.
 
 ### Run and fallback (`run_daily.py`)
 
@@ -94,7 +95,9 @@ without `--provider`:
 1. `account = store.pick_account(agent, exclude=tried)`. None left: fail with
    "Semua akun <agent> kena limit; paling cepat reset HH:MM".
 2. Set the environment: codex `CODEX_HOME=<account dir>`; claude `CLAUDE_CODE_OAUTH_TOKEN=<token>` and drop
-   `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_BASE_URL` so the subscription token is used.
+   `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_BASE_URL` and the gateway model mapping
+   (`ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL`, `ANTHROPIC_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL`,
+   `CLAUDE_CODE_SUBAGENT_MODEL`) so the subscription token is used.
    The implicit `env` Claude account runs with the environment untouched.
 3. Write `Account: <name>` into the log header, run the agent.
 4. Non-zero exit: scan this attempt's output for the agent's limit patterns. On a match, `mark_limited`

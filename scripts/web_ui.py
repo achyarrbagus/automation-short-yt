@@ -1377,7 +1377,7 @@ function renderAccounts(){
       if(!changed){renderAccounts.poll=setTimeout(poll,3000);return}
       renderAccounts();
       if(j.account_login.status!=='running'){toast(j.account_login.status==='done'?'Akun Codex ditambahkan':'Login Codex gagal');refresh()}
-    }catch(e){toast(e.message)}};
+    }catch(e){toast(e.message);clearTimeout(renderAccounts.poll);renderAccounts.poll=setTimeout(poll,3000)}};
   clearTimeout(renderAccounts.poll);
   if(running)renderAccounts.poll=setTimeout(poll,3000);
 }
@@ -1385,7 +1385,8 @@ function acctHint(){
   // Which account the chosen agent starts with; codex/claude only (not opencode or custom providers).
   const list=(state.accounts||{})[$('#agent').value]||[],free=list.find(a=>!a.limited_until);
   put($('#acctHint'),!list.length?null:free?el('span',{class:'muted'},'Akun: '+free.label):
-    el('span',{class:'warn'},'Semua akun kena limit sampai '+list.map(a=>a.limited_until).sort()[0]));
+    el('span',{class:'warn'},'Semua akun kena limit sampai '+
+      list.reduce((a,b)=>Date.parse(b.limited_until_iso)<Date.parse(a.limited_until_iso)?b:a).limited_until));
 }
 $('#settings').onclick=openSettings;
 $('#setCancel').onclick=()=>$('#setDlg').close();

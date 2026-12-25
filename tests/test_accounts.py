@@ -27,6 +27,7 @@ class AccountsTestCase(unittest.TestCase):
             self.addCleanup(patcher.stop)
         os.environ.pop('CLAUDE_CODE_OAUTH_TOKEN', None)
         os.environ.pop('ANTHROPIC_API_KEY', None)
+        os.environ.pop('ANTHROPIC_AUTH_TOKEN', None)
         self.now = datetime.now(accounts.ZONE)
 
 
@@ -58,6 +59,9 @@ class StorageTest(AccountsTestCase):
             last = accounts.list_accounts('claude')[-1]
             self.assertEqual(last['name'], 'env')
             self.assertIs(last['implicit'], True)
+        gateway = {'ANTHROPIC_BASE_URL': 'https://gw.example', 'ANTHROPIC_AUTH_TOKEN': 'gw-token123'}
+        with mock.patch.dict(os.environ, gateway):
+            self.assertEqual(self.names(), ['a', 'env'])
         with self.assertRaises(ValueError):
             accounts.save_account('claude', 'env', token='t' * 10)
 
@@ -84,7 +88,10 @@ class StorageTest(AccountsTestCase):
         saved = accounts.list_accounts('claude')[0]
         self.assertEqual(accounts.account_env('claude', saved), {
             'CLAUDE_CODE_OAUTH_TOKEN': 'tok-aaaaaaaa', 'ANTHROPIC_API_KEY': None,
-            'ANTHROPIC_AUTH_TOKEN': None, 'ANTHROPIC_BASE_URL': None})
+            'ANTHROPIC_AUTH_TOKEN': None, 'ANTHROPIC_BASE_URL': None,
+            'ANTHROPIC_DEFAULT_OPUS_MODEL': None, 'ANTHROPIC_DEFAULT_SONNET_MODEL': None,
+            'ANTHROPIC_DEFAULT_HAIKU_MODEL': None, 'ANTHROPIC_MODEL': None,
+            'ANTHROPIC_SMALL_FAST_MODEL': None, 'CLAUDE_CODE_SUBAGENT_MODEL': None})
         with mock.patch.dict(os.environ, {'ANTHROPIC_API_KEY': 'sk-envkey123'}):
             env = accounts.list_accounts('claude')[-1]
             self.assertEqual(accounts.account_env('claude', env), {})
@@ -97,7 +104,19 @@ class StorageTest(AccountsTestCase):
         self.assertTrue(all('token' not in a for rows in out.values() for a in rows))
         self.assertEqual(out['claude'][0]['hint'], '••••aaaa')
         self.assertIsNone(out['claude'][0]['limited_until'])
+        self.assertIsNone(out['claude'][0]['limited_until_iso'])
         self.assertEqual(out['codex'], [])
+
+    def test_describe_reset_time(self):
+        now = datetime(2026, 12, 25, 10, 0, tzinfo=accounts.ZONE)
+        accounts.save_account('claude', 'a', token='tok-aaaaaaaa')
+        accounts.save_account('claude', 'b', token='tok-bbbbbbbb')
+        today, tomorrow = now.replace(hour=13), now + timedelta(days=1, hours=3)
+        accounts.mark_limited('claude', 'a', today, 'x')
+        accounts.mark_limited('claude', 'b', tomorrow, 'x')
+        a, b = accounts.describe(now)['claude']
+        self.assertEqual((a['limited_until'], a['limited_until_iso']), ('13:00', today.isoformat()))
+        self.assertEqual((b['limited_until'], b['limited_until_iso']), ('26 Des 13:00', tomorrow.isoformat()))
 
     def test_earliest_reset_and_update_keeps_token(self):
         accounts.save_account('claude', 'a', token='tok-aaaaaaaa')
@@ -142,6 +161,24 @@ class LimitTest(unittest.TestCase):
     def test_only_tail_counts(self):
         text = "You've hit your usage limit. Try again in 2 hours." + 'x' * 5000
         self.assertIsNone(accounts.detect_limit('codex', text, self.now))
+
+    def test_codex_last_try_again_wins(self):
+        text = ("You've hit your usage limit. Try again in 2 hours.\n"
+                "You've hit your usage limit. Try again in 45 minutes.")
+        self.assertEqual(accounts.detect_limit('codex', text, self.now), self.now + timedelta(minutes=45))
+
+    def test_claude_limit_variants(self):
+        for text in ("You've hit your weekly limit", '5-hour limit reached \u2219 resets 3pm',
+                     'limit reached \u00b7 resets 5pm', "You've hit your limit \u00b7 resets 5pm (Asia/Jakarta)",
+                     'Claude usage limit reached. Your limit will reset at 9am',
+                     'Claude AI usage limit reached|1767240000'):
+            with self.subTest(text=text):
+                self.assertIsNotNone(accounts.detect_limit('claude', text, self.now))
+        self.assertEqual(accounts.detect_limit('claude', '5-hour limit reached \u2219 resets 3pm', self.now),
+                         datetime(2026, 12, 25, 15, 0, tzinfo=accounts.ZONE))
+        for text in ('Hit the rate limit for tool calls, retrying', 'Error: render failed'):
+            with self.subTest(text=text):
+                self.assertIsNone(accounts.detect_limit('claude', text, self.now))
 
     def test_other_failure(self):
         self.assertIsNone(accounts.detect_limit('codex', 'Error: render failed', self.now))

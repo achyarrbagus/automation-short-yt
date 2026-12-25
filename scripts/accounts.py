@@ -24,8 +24,12 @@ AGENTS = ('codex', 'claude')
 ENV_ACCOUNT = 'env'
 CODEX_DIR = ROOT / 'credentials' / 'agents' / 'codex'
 ZONE = ZoneInfo(os.environ.get('AUTOMATION_TIMEZONE', 'Asia/Jakarta'))
-# Removed from the child environment when running a saved Claude account, so they cannot override its token.
-CLAUDE_STRIP = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL')
+# Removed from the child environment when running a saved Claude account, so neither another credential nor a
+# gateway's model mapping can override its subscription token.
+CLAUDE_STRIP = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL',
+                'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+                'ANTHROPIC_MODEL', 'ANTHROPIC_SMALL_FAST_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL')
+MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des')
 
 
 def _check_agent(agent):
@@ -68,7 +72,7 @@ def list_accounts(agent, now=None):
            for name, data in saved]
     if agent == 'claude':
         env = store.environ()
-        if env.get('CLAUDE_CODE_OAUTH_TOKEN') or env.get('ANTHROPIC_API_KEY'):
+        if env.get('CLAUDE_CODE_OAUTH_TOKEN') or env.get('ANTHROPIC_API_KEY') or env.get('ANTHROPIC_AUTH_TOKEN'):
             out.append({'name': ENV_ACCOUNT, 'label': 'dari .env', 'implicit': True, 'token': ''})
     for account in out:
         until, error = limits.get(account['name'], (None, ''))
@@ -167,8 +171,20 @@ def account_env(agent, account):
     return {'CLAUDE_CODE_OAUTH_TOKEN': account['token'], **dict.fromkeys(CLAUDE_STRIP)}
 
 
+def _clock(until, now):
+    """Limit end for display: HH:MM today, with the date ("26 Des 13:00") on any other day."""
+    until = until.astimezone(ZONE)
+    if until.date() == now.astimezone(ZONE).date():
+        return until.strftime('%H:%M')
+    return f'{until.day} {MONTHS[until.month - 1]} {until.strftime("%H:%M")}'
+
+
 def describe(now=None):
-    """Accounts for the UI; tokens never leave the server, only a short hint."""
+    """Accounts for the UI; tokens never leave the server, only a short hint.
+
+    limited_until is the display string; limited_until_iso is the full timestamp, for sorting.
+    """
+    now = now or datetime.now(ZONE)
     out = {}
     for agent in AGENTS:
         rows = []
@@ -176,7 +192,8 @@ def describe(now=None):
             token = account.pop('token', '')
             until = account['limited_until']
             rows.append({**account, 'hint': _hint(token),
-                         'limited_until': until.astimezone(ZONE).strftime('%H:%M') if until else None})
+                         'limited_until': _clock(until, now) if until else None,
+                         'limited_until_iso': until.astimezone(ZONE).isoformat() if until else None})
         out[agent] = rows
     return out
 
@@ -186,11 +203,13 @@ DEFAULT_RESET = timedelta(hours=5)
 # Each pattern was written against these messages (no real logs were available to confirm them):
 #   codex:  "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), or try again in 2 hours 13 minutes."
 #   claude: "You've hit your limit \u00b7 resets 5pm (Asia/Jakarta)"
+#           "You've hit your weekly limit", "5-hour limit reached \u2219 resets 3pm"
 #           "Claude usage limit reached. Your limit will reset at 9am"
 #           "Claude AI usage limit reached|1767240000"
 LIMIT_PATTERNS = {
     'codex': re.compile(r"hit your usage limit|usage limit.{0,80}try again in", re.I | re.S),
-    'claude': re.compile(r"hit your limit|claude (?:ai )?usage limit reached", re.I),
+    'claude': re.compile(r"hit your (?:\w+ )?limit|limit reached\s*[\u00b7\u2219\u2022]\s*resets|usage limit reached",
+                         re.I),
 }
 _TRY_AGAIN = re.compile(r'try again in ([^.\n]*)', re.I)
 _DURATION = re.compile(r'(\d+)\s*(day|hour|hr|minute|min|second|sec)', re.I)
@@ -202,8 +221,8 @@ _CLOCK = re.compile(r'resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)(?:\s*
 def _reset_time(agent, text, now):
     """Reset moment named in the message, or None when it cannot be read."""
     if agent == 'codex':
-        m = _TRY_AGAIN.search(text)
-        parts = _DURATION.findall(m.group(1)) if m else []
+        matches = _TRY_AGAIN.findall(text)  # the last message is the current one
+        parts = _DURATION.findall(matches[-1]) if matches else []
         if parts:
             return now + timedelta(seconds=sum(int(n) * _UNIT_SECONDS[u.lower()] for n, u in parts))
         return None
