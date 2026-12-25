@@ -17,6 +17,8 @@ Skrip melakukan pengecekan teknis, bukan jaminan bahwa fakta, sumber, caption at
 Setiap channel YouTube punya satu profile (nama: huruf kecil, angka, tanda hubung) yang tersimpan di database app `credentials/studio.db`; token tetap di `credentials/`. Field profile (format JSON, contoh lengkap di `profiles/example.json.sample`):
 
 - `topic`, `language`, `brief`: niche channel, dimasukkan ke prompt produksi (misalnya `"surprising, verified world history facts"`). Aturan sumber dan validasi tetap berlaku untuk semua niche.
+- Pencarian topik memakai skill `yt-viral` yang disertakan di `vendor/youtube-agent-skill`, berdasarkan niche dan brief profile. Agent meneliti data YouTube publik tanpa login, membandingkan views dengan median sampel channel, dan menyimpan hasil serta keterbatasannya di folder batch `viral-research/`. Jika datanya tidak cukup, agent memakai sumber berita tepercaya tanpa mengklaim topik terbukti viral. Prompt atau naskah khusus dari pengguna tetap menentukan topik.
+- Alur produksi juga memakai `yt-script` untuk naskah dan opsi hook, prinsip `yt-shorts` untuk struktur, `yt-edit` jika ada transkrip bertimestamp, serta `yt-package` dan `yt-seo` untuk judul dan deskripsi. Laporan disimpan di folder cerita; skor berbasis bahasa Inggris hanya panduan dan tidak menjamin hasil. Skill audit, retensi, chapter, komentar, dan perencanaan dipakai hanya jika ada kebutuhan dan data yang sesuai.
 - `category_id`, `language_code`: kategori dan bahasa video di YouTube (28 = Science & Technology, 27 = Education, 24 = Entertainment).
 - `elevenlabs_voice_id`: suara khusus channel; kosong berarti voice default dari Pengaturan atau `.env`.
 - `slots`: tiga jam tayang WIB; `auto`, `hour`, `minute`: ikut scheduler harian atau manual saja.
