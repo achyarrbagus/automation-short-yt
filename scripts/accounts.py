@@ -25,6 +25,7 @@ import store
 
 ROOT = store.ROOT
 AGENTS = ('codex', 'claude', 'devin')
+LAST_RESORT = 'devin'  # runs when every Codex or Claude account is limited
 ENV_ACCOUNT = 'env'
 CODEX_DIR = ROOT / 'credentials' / 'agents' / 'codex'
 DEVIN_DIR = ROOT / 'credentials' / 'agents' / 'devin'  # used as XDG_DATA_HOME
@@ -314,6 +315,24 @@ def run_with_fallback(agent, attempt, note, now=lambda: datetime.now(ZONE)):
     reset = earliest_reset(agent, now())
     raise AllLimited(f'Semua akun {agent} kena limit'
                      + (f'; paling cepat reset {reset.astimezone(ZONE).strftime("%H:%M")}' if reset else ''))
+
+
+def run_with_last_resort(agent, make_attempt, note, now=lambda: datetime.now(ZONE)):
+    """run_with_fallback for agent; when all its Codex or Claude accounts are limited, go on with Devin's.
+
+    make_attempt(agent) returns the attempt for that agent. Returns (agent that ran last, exit code).
+    Without an available Devin account the original AllLimited is raised unchanged.
+    """
+    try:
+        return agent, run_with_fallback(agent, make_attempt(agent), note, now)
+    except AllLimited as first:
+        if agent not in ('codex', 'claude') or pick(LAST_RESORT, now=now()) is None:
+            raise
+        note(f'Semua akun {agent} kena limit, pindah ke Devin')
+        try:
+            return LAST_RESORT, run_with_fallback(LAST_RESORT, make_attempt(LAST_RESORT), note, now)
+        except AllLimited as second:
+            raise AllLimited(f'{first}; {second}') from None
 
 
 def login_codex(name, label='', codex='codex'):

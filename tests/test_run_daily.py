@@ -24,6 +24,7 @@ class AccountAttemptTest(unittest.TestCase):
             with self.log.open('a', encoding='utf-8') as f:
                 f.write(self.outputs.pop(0))
             return 1
+        self.run_agent = run_agent
 
         def note(line):
             with self.log.open('a', encoding='utf-8') as f:
@@ -58,6 +59,34 @@ class AccountAttemptTest(unittest.TestCase):
         self.assertTrue((self.out / 'story-notes').is_file())
         self.assertTrue((self.out / 'other').is_dir())
         self.assertTrue(self.log.is_file())
+
+
+    def test_shared_attempts_clean_before_fallback_agent(self):
+        """The Devin fallback is a second account_attempt; sharing the history keeps its first run clean."""
+        self.outputs = ['', '']
+        shared = []
+        first = run_daily.account_attempt(self.run_agent, {}, self.out, self.log, lambda line: None, shared)
+        first({'name': 'a'}, {})
+        (self.out / 'story-1').mkdir()
+        second = run_daily.account_attempt(self.run_agent, {}, self.out, self.log, lambda line: None, shared)
+        second({'name': 'd1'}, {})
+        self.assertFalse((self.out / 'story-1').exists())
+
+
+class AgentCommandTest(unittest.TestCase):
+    def test_devin_command(self):
+        base = ['devin', '-p', '--permission-mode', 'dangerous', '--respect-workspace-trust', 'false',
+                '--process-model', 'in-process']
+        fallback = run_daily.agent_command('devin', '')
+        self.assertEqual(fallback, base)
+        self.assertNotIn('--model', fallback)
+        self.assertEqual(run_daily.agent_command('devin', 'swe-1'), base + ['--model', 'swe-1'])
+
+    def test_model_flags(self):
+        self.assertEqual(run_daily.agent_command('claude', 'opus')[-4:], ['/opt/lemo-opuscar', '--model', 'opus', '--'])
+        self.assertEqual(run_daily.agent_command('codex', 'gpt-5')[-2:], ['--model', 'gpt-5'])
+        self.assertEqual(run_daily.agent_command('opencode', ''), run_daily.AGENTS['opencode'])
+        self.assertIsNot(run_daily.agent_command('opencode', ''), run_daily.AGENTS['opencode'])
 
 
 if __name__ == '__main__':

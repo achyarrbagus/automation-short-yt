@@ -24,6 +24,8 @@ AGENTS = {
     'claude': ['claude', '-p', '--dangerously-skip-permissions',
                '--disallowedTools', 'Task', '--add-dir', '/opt/lemo-opuscar', '--'],
     'opencode': ['opencode', 'run', '--auto', '--archived', '--standalone'],
+    'devin': ['devin', '-p', '--permission-mode', 'dangerous', '--respect-workspace-trust', 'false',
+              '--process-model', 'in-process'],
 }
 PROVIDER_AGENTS = {'anthropic': 'claude', 'openai': 'opencode'}  # agent CLI per custom provider API format
 
@@ -45,9 +47,21 @@ def provider_env(name, custom, model):
     return {'OPENCODE_CONFIG_CONTENT': json.dumps(config), 'CUSTOM_PROVIDER_API_KEY': key}
 
 
-def account_attempt(run_agent, env, out, log, note):
-    """attempt(account, overrides) for accounts.run_with_fallback around run_agent(child_env), which logs to log."""
-    attempts = []
+def agent_command(agent, model):
+    """The agent's command line without the prompt, which goes last; model may be empty for the default."""
+    command = list(AGENTS[agent])
+    if model:
+        # claude takes the prompt after "--", so its flags go before it.
+        command = command[:-1] + ['--model', model, '--'] if agent == 'claude' else command + ['--model', model]
+    return command
+
+
+def account_attempt(run_agent, env, out, log, note, attempts=None):
+    """attempt(account, overrides) for accounts.run_with_fallback around run_agent(child_env), which logs to log.
+
+    attempts is the run's attempt history; share it between agents so a fallback agent also starts clean.
+    """
+    attempts = [] if attempts is None else attempts
 
     def attempt(account, overrides):
         """One agent run with an account's environment; returns its exit code and the tail of its output."""
@@ -147,7 +161,6 @@ If it is a complete narration script, use it as the narration, editing only for 
     with log.open('w', encoding='utf-8') as f:
         f.write(f'Agent: {args.agent}\nModel: {model or "default"}\n'
                 + (f'Provider: {args.provider}\n' if custom else '') + f'Profile: {profile["name"]}\n')
-    command = list(AGENTS[args.agent])
     if custom:
         # Drop the agent's usual credentials so they are never sent to the custom endpoint.
         for key in ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'OPENCODE_CONFIG_CONTENT'):
@@ -155,30 +168,37 @@ If it is a complete narration script, use it as the narration, editing only for 
         env.update(provider_env(args.provider, custom, model))
         if custom['type'] == 'openai':
             model = f'custom-{args.provider}/{model}'
-    if model:
-        # claude takes the prompt after "--", so its flags go before it.
-        command = command[:-1] + ['--model', model, '--'] if args.agent == 'claude' else command + ['--model', model]
     if profile['elevenlabs_voice_id']:
         env['ELEVENLABS_VOICE_ID'] = profile['elevenlabs_voice_id']
 
-    def run_agent(child_env):
-        with log.open('a', encoding='utf-8') as f:
-            return subprocess.run(command + [prompt], cwd='/workspace', stdin=subprocess.DEVNULL,
-                                  stdout=f, stderr=subprocess.STDOUT, env=child_env).returncode
+    def runner(command):
+        def run_agent(child_env):
+            with log.open('a', encoding='utf-8') as f:
+                return subprocess.run(command + [prompt], cwd='/workspace', stdin=subprocess.DEVNULL,
+                                      stdout=f, stderr=subprocess.STDOUT, env=child_env).returncode
+        return run_agent
 
+    agent = args.agent
     if custom or args.agent not in accounts.AGENTS:
-        returncode = run_agent(env)
+        returncode = runner(agent_command(args.agent, model))(env)
     else:
         def note(line):
             with log.open('a', encoding='utf-8') as f:
                 f.write(line + '\n')
 
+        attempts = []
+
+        def make_attempt(which):
+            # Only the chosen agent gets the picked model; a Codex or Claude model name means nothing to Devin.
+            command = agent_command(which, model if which == args.agent else '')
+            return account_attempt(runner(command), env, out, log, note, attempts)
+
         try:
-            returncode = accounts.run_with_fallback(args.agent, account_attempt(run_agent, env, out, log, note), note)
+            agent, returncode = accounts.run_with_last_resort(args.agent, make_attempt, note)
         except accounts.AllLimited as error:
             raise SystemExit(str(error))
     if returncode:
-        raise SystemExit(f'Production failed with {args.agent} (exit {returncode}); see {log}')
+        raise SystemExit(f'Production failed with {agent} (exit {returncode}); see {log}')
     manifests = [out / f'story-{i}' / 'manifest.json' for i in range(1, 2 if args.single else 4)]
     for manifest in manifests:
         data = validate(manifest)
