@@ -16,6 +16,9 @@ CODEX_LOGIN = ('\nWelcome to Codex [v0.180.0]\n'
                '   \x1b[94mhttps://auth.openai.com/codex/device\x1b[0m\n'
                '\x1b[1m2. Enter this one-time code \x1b[90m(expires in 15 minutes)\x1b[0m\n'
                '   \x1b[94mL1VC-INZ9M\x1b[0m\n')
+# Same line as `devin auth login --force-manual-token-flow` prints, with colour codes added.
+DEVIN_LOGIN = ('\x1b[1mVisit \x1b[4mhttps://app.devin.ai/auth/cli/continue?state=abc123&port=0\x1b[0m '
+               'to sign in, then copy the code and paste it below.\n')
 
 
 class AccountLoginStatusTest(unittest.TestCase):
@@ -30,12 +33,12 @@ class AccountLoginStatusTest(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def add_job(self, log_text):
-        (self.root / 'codex-a.log').write_text('$ python3 -u scripts/accounts.py login-codex --name a\n' + log_text,
-                                               encoding='utf-8')
+    def add_job(self, log_text, agent='codex'):
+        (self.root / f'{agent}-a.log').write_text(
+            f'$ python3 -u scripts/accounts.py login-{agent} --name a\n' + log_text, encoding='utf-8')
         # Our own pid counts as alive, so a log without the exit mark reads as running.
         job = {'id': 'agent-login-1', 'kind': 'agent-login', 'pid': os.getpid(), 'run': web_ui.RUN_ID,
-               'log': 'codex-a.log', 'offset': 0, 'agent': 'codex', 'account': 'a'}
+               'log': f'{agent}-a.log', 'offset': 0, 'agent': agent, 'account': 'a'}
         (self.root / 'jobs.json').write_text(json.dumps([job]), encoding='utf-8')
 
     def test_no_job(self):
@@ -56,6 +59,28 @@ class AccountLoginStatusTest(unittest.TestCase):
         self.assertEqual(status['status'], 'done')
         self.assertIsNone(status['url'])
         self.assertIsNone(status['code'])
+
+    def test_devin_login_status_url(self):
+        self.add_job(DEVIN_LOGIN, agent='devin')
+        status = web_ui.account_login_status()
+        self.assertEqual(status['status'], 'running')
+        self.assertEqual(status['agent'], 'devin')
+        self.assertTrue(status['url'].startswith('https://app.devin.ai/auth/cli/continue'))
+        self.assertNotIn('\x1b', status['url'])
+        self.assertIsNone(status['code'])
+
+    def test_start_login_rejects_unknown_agent(self):
+        # Rejected before any account lookup or job start.
+        with mock.patch.object(web_ui, 'start_job', side_effect=AssertionError('job started')), \
+                mock.patch.object(web_ui.accounts, 'list_accounts', side_effect=AssertionError('accounts read')), \
+                self.assertRaises(ValueError):
+            web_ui.start_account_login({'agent': 'claude', 'name': 'a', 'label': ''})
+
+
+class ListModelsTest(unittest.TestCase):
+    def test_list_models_devin_empty(self):
+        with mock.patch.object(web_ui.subprocess, 'run', side_effect=AssertionError('no CLI call')):
+            self.assertEqual(web_ui.list_models('devin'), [])
 
 
 if __name__ == '__main__':

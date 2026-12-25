@@ -26,11 +26,11 @@ ROOT = Path(__file__).resolve().parent.parent
 OUTPUTS = ROOT / 'outputs'
 JOBS = OUTPUTS / 'ui-jobs.json'
 ZONE = ZoneInfo('Asia/Jakarta')
-AGENTS = ('claude', 'codex', 'opencode')
+AGENTS = ('claude', 'codex', 'opencode', 'devin')
 EXIT_MARK = 'UI_EXIT'
 REQUEST_FILE = 'request.txt'  # user's idea or script for one batch
 REQUEST_MAX = 8000
-# claude takes aliases (latest of a family) or full model IDs; codex and opencode list theirs.
+# claude takes aliases (latest of a family) or full model IDs; codex and opencode list theirs; devin offers only its default.
 CLAUDE_MODELS = ['fable', 'opus', 'sonnet', 'haiku', 'claude-fable-5-1', 'claude-opus-5-5', 'claude-sonnet-5-5',
                  'claude-haiku-4-5-20251001']
 MODELS_TTL = 600
@@ -326,6 +326,8 @@ def list_models(agent):
     """Models offered for one agent; an empty list means only its default."""
     if agent == 'claude':
         return CLAUDE_MODELS
+    if agent == 'devin':
+        return []
     command = {'codex': ['codex', 'debug', 'models'], 'opencode': ['opencode', 'models']}[agent]
     with _models_lock:
         cached = _models.get(agent)
@@ -573,32 +575,42 @@ ANSI = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
 #      L1VC-INZ9M
 CODEX_LOGIN_URL = re.compile(r'https://auth\.openai\.com/\S+')
 CODEX_LOGIN_CODE = re.compile(r'\b[A-Z0-9]{4}-[A-Z0-9]{4,5}\b')
+# devin `auth login --force-manual-token-flow` prints
+#   Visit https://app.devin.ai/auth/cli/continue?... to sign in, then copy the code and paste it below.
+# and waits for the owner to paste the code from that page (sent with submit_login_code).
+DEVIN_LOGIN_URL = re.compile(r'https://app\.devin\.ai/auth/cli/\S+')
+LOGIN_AGENTS = {'codex': accounts.codex_home, 'devin': accounts.devin_home}
 
 
 def start_account_login(data):
+    agent = str(data.get('agent') or 'codex')
     name = str(data.get('name', '')).strip()
     label = str(data.get('label', '')).strip()
+    if agent not in LOGIN_AGENTS:
+        raise ValueError('Agent tidak valid')
     if running_job(lambda j: j['kind'] == 'agent-login'):
         raise ValueError('Login akun lain masih berjalan')
-    accounts.codex_home(name)  # validates the name
-    if any(a['name'] == name for a in accounts.list_accounts('codex')):
+    LOGIN_AGENTS[agent](name)  # validates the name
+    if any(a['name'] == name for a in accounts.list_accounts(agent)):
         raise ValueError('Akun sudah ada')
-    command = [sys.executable, '-u', 'scripts/accounts.py', 'login-codex', '--name', name, '--label', label]
-    return start_job('agent-login', command, OUTPUTS / 'ui-auth' / f'codex-{name}.log', agent='codex', account=name)
+    command = [sys.executable, '-u', 'scripts/accounts.py', f'login-{agent}', '--name', name, '--label', label]
+    return start_job('agent-login', command, OUTPUTS / 'ui-auth' / f'{agent}-{name}.log', agent=agent, account=name)
 
 
 def account_login_status():
-    """Latest Codex device login; the URL and one-time code are only shown while it runs."""
+    """Latest Codex or Devin login; the URL (and Codex's one-time code) are only shown while it runs.
+    Devin's code comes the other way: the owner types it in the UI."""
     job = next((j for j in reversed(load_jobs()) if j['kind'] == 'agent-login'), None)
     if not job:
         return None
+    agent = job.get('agent', 'codex')
     status, _ = job_status(job)
     text = ANSI.sub('', job_output(job))
     running = status == 'running'
-    url = CODEX_LOGIN_URL.search(text) if running else None
-    code = CODEX_LOGIN_CODE.search(text) if running else None
+    url = (DEVIN_LOGIN_URL if agent == 'devin' else CODEX_LOGIN_URL).search(text) if running else None
+    code = CODEX_LOGIN_CODE.search(text) if running and agent == 'codex' else None
     lines = [l.strip() for l in text.splitlines() if l.strip() and not l.startswith(('$ ', EXIT_MARK))]
-    return {'status': status, 'account': job.get('account'), 'url': url.group(0) if url else None,
+    return {'status': status, 'agent': agent, 'account': job.get('account'), 'url': url.group(0) if url else None,
             'code': code.group(0) if code else None, 'log': '\n'.join(lines[-4:])}
 
 
@@ -714,6 +726,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({'ok': True})
             if self.path == '/api/account/login':
                 start_account_login(data)
+                return self.send_json({'ok': True})
+            if self.path == '/api/account/login-code':
+                accounts.submit_login_code(str(data.get('name', '')), str(data.get('code', '')))
                 return self.send_json({'ok': True})
             profile = profiles.load(str(data.get('profile', '')))
             if self.path == '/api/profile/update':
@@ -1326,7 +1341,7 @@ function renderProviders(){
       el('div',{class:'set-row'},el('button',{type:'button',class:'sm primary',onclick:save},'Simpan provider'),
         el('button',{type:'button',class:'sm ghost',onclick:renderProviders},'Kosongkan'))));
 }
-const ACCT_AGENTS={codex:'Codex',claude:'Claude'};
+const ACCT_AGENTS={codex:'Codex',claude:'Claude',devin:'Devin'};
 function renderAccounts(){
   // Account buttons save on their own, like the provider ones; tokens only ever come back as a hint.
   const acc=settings.accounts,login=settings.account_login,running=!!login&&login.status==='running';
@@ -1345,29 +1360,41 @@ function renderAccounts(){
         el('button',{type:'button',class:'sm ghost','aria-label':'Turunkan '+a.label,disabled:a.implicit||i===saved.length-1,onclick:()=>move(a,1)},'▼'),
         a.limited_until?el('button',{type:'button',class:'sm',onclick:()=>act('clear-limit',{agent,name:a.name},'Limit '+a.label+' direset')},'Reset limit'):null,
         a.implicit?null:el('button',{type:'button',class:'sm ghost danger',onclick:()=>{
-          if(confirm('Hapus akun '+ACCT_AGENTS[agent]+' '+a.label+'? '+(agent==='codex'?'Login-nya ikut terhapus.':'Tokennya ikut terhapus.')))
+          if(confirm('Hapus akun '+ACCT_AGENTS[agent]+' '+a.label+'? '+(agent==='claude'?'Tokennya ikut terhapus.':'Login-nya ikut terhapus.')))
             act('delete',{agent,name:a.name},'Akun dihapus')}},'Hapus')))})};
   const cx={name:inp('Nama akun Codex',{placeholder:'contoh: kerja'}),label:inp('Label akun Codex',{placeholder:'nama tampilan (opsional)'})};
+  const dv={name:inp('Nama akun Devin',{placeholder:'contoh: tim'}),label:inp('Label akun Devin',{placeholder:'nama tampilan (opsional)'}),
+    code:inp('Kode dari halaman Devin',{type:'password',autocomplete:'off',placeholder:'tempel kode dari halaman login'})};
   const cl={name:inp('Nama akun Claude',{placeholder:'contoh: pribadi'}),label:inp('Label akun Claude',{placeholder:'nama tampilan (opsional)'}),
     token:inp('Token Claude',{type:'password',autocomplete:'new-password',placeholder:'token dari claude setup-token'})};
-  const loginBox=running?el('div',{class:'auth-box wait'},
-      el('div',{},el('span',{class:'dot pulse'}),' Menunggu login Codex untuk akun '+login.account+'.'),
+  // The latest login shows under its own agent: Codex shows a one-time code, Devin asks for the code from its page.
+  const sendCode=async()=>{const code=dv.code.value.trim();
+    try{await post('/api/account/login-code',{name:login.account,code});dv.code.value='';toast('Kode dikirim; menunggu Devin')}catch(e){toast(e.message)}};
+  const loginBox=agent=>!login||(login.agent||'codex')!==agent?null:running?el('div',{class:'auth-box wait'},
+      el('div',{},el('span',{class:'dot pulse'}),' Menunggu login '+ACCT_AGENTS[agent]+' untuk akun '+login.account+'.'),
       login.url?el('a',{class:'btn primary sm',href:login.url,target:'_blank',rel:'noopener'},'Buka halaman login ',ic('ext')):el('span',{class:'xs'},'Menyiapkan link login…'),
-      login.code?el('div',{},'Kode: ',el('code',{},login.code)):null):
-    login&&login.status==='failed'?el('div',{class:'auth-box fail'},el('b',{},'Login Codex '+login.account+' gagal'),login.log?el('pre',{},login.log):null):null;
+      login.code?el('div',{},'Kode: ',el('code',{},login.code)):null,
+      agent==='devin'?lbl('Kode dari halaman Devin',dv.code):null,
+      agent==='devin'?el('div',{class:'set-row'},el('button',{type:'button',class:'sm primary',onclick:sendCode},'Kirim kode')):null):
+    login.status==='failed'?el('div',{class:'auth-box fail'},el('b',{},'Login '+ACCT_AGENTS[agent]+' '+login.account+' gagal'),login.log?el('pre',{},login.log):null):null;
+  const startLogin=async(agent,f)=>{
+    try{await post('/api/account/login',{agent,name:f.name.value.trim(),label:f.label.value.trim()});await reload('Login '+ACCT_AGENTS[agent]+' dimulai')}catch(e){toast(e.message)}};
   put($('#acctBox'),el('legend',{},'Akun agent'),
     el('div',{class:'xs muted'},'Kalau satu akun kena limit pemakaian, produksi pindah ke akun berikutnya sesuai urutan.'),
     el('b',{class:'small'},'Codex'),
     acc.codex.length?rows('codex'):el('div',{class:'xs muted'},'Belum ada akun; memakai ~/.codex/auth.json dari host'),
-    el('div',{class:'prov-form'},el('div',{class:'two'},lbl('Nama',cx.name),lbl('Label',cx.label)),loginBox,
-      el('div',{class:'set-row'},el('button',{type:'button',class:'sm primary',disabled:running,onclick:async()=>{
-        try{await post('/api/account/login',{name:cx.name.value.trim(),label:cx.label.value.trim()});await reload('Login Codex dimulai')}catch(e){toast(e.message)}}},'Login akun Codex'))),
+    el('div',{class:'prov-form'},el('div',{class:'two'},lbl('Nama',cx.name),lbl('Label',cx.label)),loginBox('codex'),
+      el('div',{class:'set-row'},el('button',{type:'button',class:'sm primary',disabled:running,onclick:()=>startLogin('codex',cx)},'Login akun Codex'))),
     el('b',{class:'small'},'Claude'),
     rows('claude'),
     el('div',{class:'prov-form'},el('div',{class:'two'},lbl('Nama',cl.name),lbl('Label',cl.label)),lbl('Token',cl.token),
       el('div',{class:'xs muted'},'Jalankan ',el('code',{},'claude setup-token'),' di laptop lalu tempel tokennya'),
       el('div',{class:'set-row'},el('button',{type:'button',class:'sm primary',onclick:()=>
-        act('save',{agent:'claude',name:cl.name.value.trim(),label:cl.label.value.trim(),token:cl.token.value.trim()},'Akun Claude disimpan')},'Simpan akun Claude'))));
+        act('save',{agent:'claude',name:cl.name.value.trim(),label:cl.label.value.trim(),token:cl.token.value.trim()},'Akun Claude disimpan')},'Simpan akun Claude'))),
+    el('b',{class:'small'},'Devin'),
+    acc.devin.length?rows('devin'):el('div',{class:'xs muted'},'Belum ada akun Devin; Devin dipakai otomatis saat semua akun Codex/Claude kena limit'),
+    el('div',{class:'prov-form'},el('div',{class:'two'},lbl('Nama',dv.name),lbl('Label',dv.label)),loginBox('devin'),
+      el('div',{class:'set-row'},el('button',{type:'button',class:'sm primary',disabled:running,onclick:()=>startLogin('devin',dv)},'Login akun Devin'))));
   // While a login runs, poll; re-render only when the login or the accounts change so typed fields survive.
   const poll=async()=>{
     if(!$('#setDlg').open)return;
@@ -1376,13 +1403,14 @@ function renderAccounts(){
       settings.accounts=j.accounts;settings.account_login=j.account_login;
       if(!changed){renderAccounts.poll=setTimeout(poll,3000);return}
       renderAccounts();
-      if(j.account_login.status!=='running'){toast(j.account_login.status==='done'?'Akun Codex ditambahkan':'Login Codex gagal');refresh()}
+      const who=ACCT_AGENTS[j.account_login.agent||'codex'];
+      if(j.account_login.status!=='running'){toast(j.account_login.status==='done'?'Akun '+who+' ditambahkan':'Login '+who+' gagal');refresh()}
     }catch(e){toast(e.message);clearTimeout(renderAccounts.poll);renderAccounts.poll=setTimeout(poll,3000)}};
   clearTimeout(renderAccounts.poll);
   if(running)renderAccounts.poll=setTimeout(poll,3000);
 }
 function acctHint(){
-  // Which account the chosen agent starts with; codex/claude only (not opencode or custom providers).
+  // Which account the chosen agent starts with; codex/claude/devin only (not opencode or custom providers).
   const list=(state.accounts||{})[$('#agent').value]||[],free=list.find(a=>!a.limited_until);
   put($('#acctHint'),!list.length?null:free?el('span',{class:'muted'},'Akun: '+free.label):
     el('span',{class:'warn'},'Semua akun kena limit sampai '+
