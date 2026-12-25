@@ -28,7 +28,6 @@ import store
 
 ROOT = store.ROOT
 AGENTS = ('codex', 'claude', 'devin')
-LAST_RESORT = 'devin'  # runs when every Codex or Claude account is limited
 ENV_ACCOUNT = 'env'
 CODEX_DIR = ROOT / 'credentials' / 'agents' / 'codex'
 DEVIN_DIR = ROOT / 'credentials' / 'agents' / 'devin'  # used as XDG_DATA_HOME
@@ -300,11 +299,14 @@ def run_with_fallback(agent, attempt, note, now=lambda: datetime.now(ZONE)):
 
     attempt returns (exit code, output of that attempt). With no accounts it runs once as attempt(None, {}).
     A non-limit failure returns its code without switching; AllLimited is raised when none is left, and also
-    when that single run without accounts hits a limit (nothing is marked, as there is no account row).
+    when that single run without accounts hits a limit. For Codex that run (the host login) is marked as
+    ('codex', 'host') so the provider order skips it until the reset; other agents have no row to mark.
     """
     if not list_accounts(agent, now()):
         code, output = attempt(None, {})
         if code and (until := detect_limit(agent, output, now())):
+            if agent == 'codex':
+                mark_limited('codex', 'host', until, _limit_line(agent, output))
             raise AllLimited(f'Semua akun {agent} kena limit; paling cepat reset '
                              f'{until.astimezone(ZONE).strftime("%H:%M")}')
         return code
@@ -324,24 +326,6 @@ def run_with_fallback(agent, attempt, note, now=lambda: datetime.now(ZONE)):
     reset = earliest_reset(agent, now())
     raise AllLimited(f'Semua akun {agent} kena limit'
                      + (f'; paling cepat reset {reset.astimezone(ZONE).strftime("%H:%M")}' if reset else ''))
-
-
-def run_with_last_resort(agent, make_attempt, note, now=lambda: datetime.now(ZONE)):
-    """run_with_fallback for agent; when all its Codex or Claude accounts are limited, go on with Devin's.
-
-    make_attempt(agent) returns the attempt for that agent. Returns (agent that ran last, exit code).
-    Without an available Devin account the original AllLimited is raised unchanged.
-    """
-    try:
-        return agent, run_with_fallback(agent, make_attempt(agent), note, now)
-    except AllLimited as first:
-        if agent not in ('codex', 'claude') or pick(LAST_RESORT, now=now()) is None:
-            raise
-        note(f'Semua akun {agent} kena limit, pindah ke Devin')
-        try:
-            return LAST_RESORT, run_with_fallback(LAST_RESORT, make_attempt(LAST_RESORT), note, now)
-        except AllLimited as second:
-            raise AllLimited(f'{first}; {second}') from None
 
 
 def login_codex(name, label='', codex='codex'):

@@ -62,7 +62,7 @@ class AccountAttemptTest(unittest.TestCase):
 
 
     def test_shared_attempts_clean_before_fallback_agent(self):
-        """The Devin fallback is a second account_attempt; sharing the history keeps its first run clean."""
+        """A later provider in the order is a second account_attempt; sharing the history keeps its first run clean."""
         self.outputs = ['', '']
         shared = []
         first = run_daily.account_attempt(self.run_agent, {}, self.out, self.log, lambda line: None, shared)

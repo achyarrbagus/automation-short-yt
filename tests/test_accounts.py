@@ -255,6 +255,18 @@ class FallbackTest(AccountsTestCase):
         self.assertEqual(str(caught.exception), f'Semua akun codex kena limit; paling cepat reset {until}')
         self.assertEqual(accounts.list_accounts('codex', self.now), [])
 
+    def test_zero_codex_limit_marks_host(self):
+        with self.assertRaises(accounts.AllLimited):
+            self.run_fallback('codex', {None: (1, "You've hit your usage limit. Try again in 2 hours.")})
+        with store.connect() as con:
+            marks = con.execute('SELECT agent, name, until, error FROM account_limits').fetchall()
+        self.assertEqual(marks, [('codex', 'host', (self.now + timedelta(hours=2)).isoformat(),
+                                  "You've hit your usage limit. Try again in 2 hours.")])
+        with self.assertRaises(accounts.AllLimited):
+            self.run_fallback('claude', {None: (1, "You've hit your limit \u00b7 resets 5pm")})
+        with store.connect() as con:
+            self.assertEqual(con.execute('SELECT COUNT(*) FROM account_limits').fetchone()[0], 1)
+
     def test_no_accounts_other_failure_returns_code(self):
         code, calls, _ = self.run_fallback('codex', {None: (1, 'render failed')})
         self.assertEqual((code, calls), (1, [(None, {})]))
@@ -289,95 +301,6 @@ class FallbackTest(AccountsTestCase):
         accounts.mark_limited('claude', 'a', self.now + timedelta(hours=1), 'x')
         _, calls, _ = self.run_fallback('claude', {'a': (0, ''), 'b': (0, '')})
         self.assertEqual(calls[0][0], 'b')
-
-
-class LastResortTest(AccountsTestCase):
-    CODEX_LIMIT = (1, "You've hit your usage limit. Try again in 2 hours.")
-    DEVIN_LIMIT = (1, 'You are out of ACUs')
-
-    def save(self, agent, name):
-        if agent == 'codex':
-            home = accounts.codex_home(name)
-            home.mkdir(parents=True)
-            (home / 'auth.json').write_text('{}')
-        else:
-            (accounts.devin_home(name) / 'devin').mkdir(parents=True)
-            (accounts.devin_home(name) / 'devin' / 'credentials.toml').write_text('')
-        accounts.save_account(agent, name)
-
-    def run_last_resort(self, agent, results):
-        """Fake attempts per agent with scripted results per account name; returns result, calls and notes."""
-        calls, notes = [], []
-
-        def make_attempt(which):
-            def attempt(account, env):
-                name = account['name'] if account else None
-                calls.append((which, name))
-                return results[which][name]
-            return attempt
-
-        result = accounts.run_with_last_resort(agent, make_attempt, notes.append, now=lambda: self.now)
-        return result, calls, notes
-
-    def test_codex_limited_falls_to_devin(self):
-        self.save('codex', 'a')
-        self.save('devin', 'd1')
-        result, calls, notes = self.run_last_resort('codex', {'codex': {'a': self.CODEX_LIMIT},
-                                                              'devin': {'d1': (0, '')}})
-        self.assertEqual(result, ('devin', 0))
-        self.assertEqual(calls, [('codex', 'a'), ('devin', 'd1')])
-        self.assertIn('Semua akun codex kena limit, pindah ke Devin', notes)
-
-    def test_codex_without_accounts_limited_falls_to_devin(self):
-        self.save('devin', 'd1')
-        result, calls, notes = self.run_last_resort('codex', {'codex': {None: self.CODEX_LIMIT},
-                                                              'devin': {'d1': (0, '')}})
-        self.assertEqual(result, ('devin', 0))
-        self.assertEqual(calls, [('codex', None), ('devin', 'd1')])
-        self.assertIn('Semua akun codex kena limit, pindah ke Devin', notes)
-
-    def test_no_devin_account_same_error(self):
-        self.save('codex', 'a')
-        with self.assertRaises(accounts.AllLimited) as caught:
-            self.run_last_resort('codex', {'codex': {'a': self.CODEX_LIMIT}})
-        with self.assertRaises(accounts.AllLimited) as alone:
-            accounts.run_with_fallback('codex', lambda account, env: self.CODEX_LIMIT, lambda line: None,
-                                       now=lambda: self.now)
-        self.assertEqual(str(caught.exception), str(alone.exception))
-        self.assertTrue(str(caught.exception).startswith('Semua akun codex kena limit'))
-
-    def test_no_devin_account_no_note(self):
-        self.save('codex', 'a')
-        notes = []
-        with self.assertRaises(accounts.AllLimited):
-            accounts.run_with_last_resort('codex', lambda agent: lambda account, env: self.CODEX_LIMIT,
-                                          notes.append, now=lambda: self.now)
-        self.assertFalse(any('Devin' in n for n in notes))
-
-    def test_devin_also_limited(self):
-        self.save('codex', 'a')
-        self.save('devin', 'd1')
-        with self.assertRaises(accounts.AllLimited) as caught:
-            self.run_last_resort('codex', {'codex': {'a': self.CODEX_LIMIT}, 'devin': {'d1': self.DEVIN_LIMIT}})
-        self.assertIn('Semua akun codex kena limit', str(caught.exception))
-        self.assertIn('Semua akun devin kena limit', str(caught.exception))
-
-    def test_non_limit_failure_no_devin(self):
-        self.save('codex', 'a')
-        self.save('devin', 'd1')
-        result, calls, notes = self.run_last_resort('codex', {'codex': {'a': (1, 'render failed')},
-                                                              'devin': {'d1': (0, '')}})
-        self.assertEqual(result, ('codex', 1))
-        self.assertEqual(calls, [('codex', 'a')])
-        self.assertFalse(any('Devin' in n for n in notes))
-
-    def test_devin_run_no_further_fallback(self):
-        self.save('devin', 'd1')
-        with self.assertRaises(accounts.AllLimited) as caught:
-            self.run_last_resort('devin', {'devin': {'d1': self.DEVIN_LIMIT}})
-        self.assertTrue(str(caught.exception).startswith('Semua akun devin kena limit'))
-        self.assertNotIn('codex', str(caught.exception))
-        self.assertNotIn('claude', str(caught.exception))
 
 
 class LoginTest(AccountsTestCase):

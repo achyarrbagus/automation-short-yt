@@ -189,12 +189,11 @@ If it is a complete narration script, use it as the narration, editing only for 
         attempts = []
 
         def make_attempt(which):
-            # Only the chosen agent gets the picked model; a Codex or Claude model name means nothing to Devin.
-            command = agent_command(which, model if which == args.agent else '')
-            return account_attempt(runner(command), env, out, log, note, attempts)
+            # The attempt history is shared so a later agent in the same run also starts from a clean batch.
+            return account_attempt(runner(agent_command(which, model)), env, out, log, note, attempts)
 
         try:
-            agent, returncode = accounts.run_with_last_resort(args.agent, make_attempt, note)
+            returncode = accounts.run_with_fallback(args.agent, make_attempt(args.agent), note)
         except accounts.AllLimited as error:
             raise SystemExit(str(error))
     if returncode:
