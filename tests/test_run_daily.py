@@ -30,6 +30,7 @@ behaviour = d / (name + '.py')
 if behaviour.exists():
     exec(behaviour.read_text())
 (pathlib.Path(os.environ['FAKE_OUT']) / 'story-1').mkdir(parents=True, exist_ok=True)
+(pathlib.Path(os.environ['FAKE_OUT']) / 'story-1' / 'manifest.json').write_text('{{}}')
 print(name + ' done')
 '''
 CODEX_LIMIT = '''print("You've hit your usage limit. Try again in 2 hours."); sys.exit(1)'''
@@ -98,6 +99,18 @@ class AccountAttemptTest(unittest.TestCase):
         second = run_daily.account_attempt(self.run_agent, {}, self.out, self.log, lambda line: None, shared)
         second({'name': 'd1'}, {})
         self.assertFalse((self.out / 'story-1').exists())
+
+    def test_skill_log_is_fresh_for_each_attempt(self):
+        self.outputs = ['', '']
+        self.attempt({'name': 'a'}, {})
+        skill_log = self.out / 'skill-usage.log'
+        self.assertIn('Percobaan 1', skill_log.read_text())
+        with skill_log.open('a') as f:
+            f.write('yt-script dibaca (laporan agent)\n')
+        self.attempt({'name': 'b'}, {})
+        text = skill_log.read_text()
+        self.assertIn('Percobaan 2', text)
+        self.assertNotIn('yt-script dibaca', text)
 
 
 class AgentCommandTest(unittest.TestCase):
@@ -192,6 +205,8 @@ class MainTest(unittest.TestCase):
         self.assertIn('Provider: codex (default)\n', log)
         self.assertIn('Semua akun codex kena limit, pindah ke claude (default)\nProvider: claude (default)\n', log)
         self.assertIn('claude done', log)
+        self.assertIn('Agent dijalankan: codex\nModel diminta: default (ditentukan agent; model aktual tidak diketahui)', log)
+        self.assertIn('Agent dijalankan: claude\nModel diminta: default (ditentukan agent; model aktual tidak diketahui)', log)
         self.assertNotIn('Urutan provider kosong', log)
         self.assertTrue((self.out / 'story-1').is_dir())
 
@@ -232,6 +247,27 @@ class MainTest(unittest.TestCase):
         self.assertEqual([c['agent'] for c in self.calls()], ['codex'])
         self.assertTrue(log.startswith('Agent: codex\nModel: default\nProfile: ch\n'))
         self.assertNotIn('Provider:', log)
+
+    def test_manual_devin_model_is_passed_and_logged(self):
+        self.save_devin('d1')
+        error, log, _ = self.main('--agent', 'devin', '--model', 'opus')
+        self.assertIsNone(error)
+        self.assertEqual([c['agent'] for c in self.calls()], ['devin'])
+        self.assertIn('Agent dijalankan: devin\nModel diminta: opus\n', log)
+        self.assertIn('--model opus --print', log)
+
+    def test_skill_log_instructions_reach_agent(self):
+        self.behave('codex', 'assert "skill-usage.log" in sys.argv[-1]\n'
+                             'assert "Never claim you read a file" in sys.argv[-1]')
+        error, _, _ = self.main('--agent', 'codex')
+        self.assertIsNone(error)
+        self.assertIn('menunggu laporan agent', (self.out / 'skill-usage.log').read_text())
+
+    def test_zero_exit_without_manifest_reports_agent_output(self):
+        self.behave('codex', 'print("Unable to complete production")\nsys.exit(0)')
+        error, _, _ = self.main('--agent', 'codex')
+        self.assertIn('agent tidak membuat story-1/manifest.json', error)
+        self.assertIn('Unable to complete production', error)
 
     def test_manual_runs_limited_row(self):
         """A manual pick is not skipped for an earlier limit mark."""

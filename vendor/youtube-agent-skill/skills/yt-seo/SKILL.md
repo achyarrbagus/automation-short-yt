@@ -9,14 +9,14 @@ description: >-
 # yt-seo
 
 Search is a smaller lever than packaging and a bigger one than people think for evergreen videos.
-For a video aimed at the subscriber feed, say so and spend the effort on `/yt-package` instead.
+For a video aimed at the subscriber feed, say so and spend the effort on the `yt-package` skill instead.
 
 ## Before you write
 
-1. Read `~/.claude/youtube/voice.md` if it exists. That is the user's voice profile: how they talk
+1. Read `~/.agents/youtube/voice.md` if it exists (fall back to the legacy `~/.claude/youtube/voice.md`). That is the user's voice profile: how they talk
    on camera, the words they never use, who they are talking to, what they will not claim. If it
    does not exist, ask for **three of their own videos**, read or transcribe them, infer the voice,
-   and write the file. A script in the wrong voice is worse than no script, because they have to
+   and write it to `~/.agents/youtube/voice.md`. A script in the wrong voice is worse than no script, because they have to
    read it out loud.
 2. Never invent a number, a result or a source. If a figure would strengthen it and you do not have
    one, ask for it or write the line without it.
@@ -26,7 +26,7 @@ For a video aimed at the subscriber feed, say so and spend the effort on `/yt-pa
 - **The first two lines are the only ones anyone reads.** They show above "...more" and they are
   the search snippet. Say what the video gives them, in the words they would have typed.
 - Then the link or the resource, if there is one, so it is above the fold.
-- Then chapters (`/yt-chapters` writes them).
+- Then chapters (the `yt-chapters` skill writes them).
 - Then the long version: what is covered, who it is for, what it assumes.
 
 ## Tags, honestly

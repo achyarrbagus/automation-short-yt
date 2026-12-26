@@ -293,6 +293,10 @@ class BatchAgentTest(TempStoreTest):
         self.assertEqual(web_ui.agent_from_log(log), 'opencode')
         self.assertEqual(web_ui.model_from_log(log), 'm2')
 
+    def test_model_from_last_actual_attempt(self):
+        log = self.write_log('Agent: otomatis\nModel diminta: opus\nModel diminta: gpt-5\n')
+        self.assertEqual(web_ui.model_from_log(log), 'gpt-5')
+
     def test_batch_badge_for_ui_automatic_job(self):
         outputs = self.root / 'outputs' / 'p'
         batch = outputs / '2026-12-25' / 'batch-ui-otomatis-100000'
