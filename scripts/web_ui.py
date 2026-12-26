@@ -277,11 +277,12 @@ def batches(profile):
             'path': r, 'name': d.name if d.name.startswith('batch-') else r,
             'archived': r.startswith('outputs/archive-'),
             'agent': agent,
-            'model': (job or {}).get('model') or model_from_log(log),
+            'model': model_from_log(log) or (job or {}).get('model') or None,
             'started': (job or {}).get('started'),
             'updated': dt.datetime.fromtimestamp(last, ZONE).isoformat(timespec='seconds'),
             'status': status, 'exit_code': code,
             'log': tail(ROOT / job['log']) if job and status in ('failed', 'stopped') else '',
+            'skill_log': tail(d / 'skill-usage.log', 30) if (d / 'skill-usage.log').is_file() else '',
             'stories': stories,
             'request': request.read_text(encoding='utf-8').strip() if request.is_file() else '',
         })
@@ -327,10 +328,12 @@ def agent_from_log(log):
 
 def model_from_log(log):
     try:
-        with log.open(encoding='utf-8') as f:
-            lines = [f.readline() for _ in range(3)]
+        lines = log.read_text(encoding='utf-8', errors='replace').splitlines()
     except OSError:
         return None
+    attempts = [line.split(':', 1)[1].strip() for line in lines if line.startswith('Model diminta:')]
+    if attempts:
+        return attempts[-1]
     found = [line.split(':', 1)[1].strip() for line in lines if line.startswith('Model:')]
     return found[0] if found and found[0] != 'default' else None
 
@@ -1152,6 +1155,7 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .batch-body{padding:4px 18px}
 .batch-body>.empty{padding:14px 0}
 .batch>pre{margin:12px 18px 0}
+.skill-log{margin:12px 18px 0;min-width:0}.skill-log pre{margin-top:8px}
 .story{display:grid;grid-template-columns:128px minmax(0,1fr);gap:18px;padding:16px 0;border-top:1px solid var(--line)}
 .story:first-child{border-top:0}
 .story.compact{grid-template-columns:1fr;gap:6px}
@@ -1217,6 +1221,23 @@ dialog::backdrop{background:rgba(10,10,10,.45);backdrop-filter:blur(2px)}
 .prov-form{display:grid;gap:10px;padding:12px;border:1px dashed var(--line2);border-radius:11px}
 code{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--chip);padding:1px 5px;border-radius:5px;word-break:break-all}
 .dlg-foot{display:flex;justify-content:flex-end;gap:8px;padding:14px 20px;border-top:1px solid var(--line);background:var(--panel2);position:sticky;bottom:0}
+/* Keep the settings form within the dialog even when labels or URLs are long. */
+#setDlg{width:min(680px,calc(100vw - 32px));overflow:hidden}
+#setForm{display:flex;flex-direction:column;max-height:calc(100dvh - 32px);min-width:0}
+#setForm .dlg-head{flex:none;padding-bottom:14px;border-bottom:1px solid var(--line)}
+#setBody{flex:1;min-height:0;min-width:0;overflow-y:auto;overflow-x:hidden;grid-template-columns:minmax(0,1fr);gap:20px;overscroll-behavior:contain}
+#setBody fieldset,#setBody .field,#setBody .set-row,#setBody .prov-form{min-width:0;max-width:100%}
+#setBody fieldset{grid-template-columns:minmax(0,1fr);gap:12px}
+#setBody fieldset+fieldset{border-top:1px solid var(--line);padding-top:18px}
+#setBody .xs{overflow-wrap:anywhere}
+#setBody code{overflow-wrap:anywhere}
+#setBody .set-row{flex-wrap:wrap}
+#setBody .set-row input,#setBody .set-row select{width:0;min-width:0}
+#orderBox .prov{flex-wrap:wrap;align-items:flex-start}
+#orderBox .prov>div:first-child{flex:1 1 150px}
+#orderBox .prov>.set-row{flex:2 1 310px;justify-content:flex-end}
+#orderBox .prov>.set-row select{flex:1 1 160px;width:auto;min-width:120px}
+#setForm .dlg-foot{position:static;flex:none}
 @media (max-width:900px){.grid2,.hero{grid-template-columns:1fr}}
 @media (max-width:640px){.platforms,.make,.two{grid-template-columns:1fr}.story,.story.playing{grid-template-columns:96px minmax(0,1fr);gap:12px}.thumb,.story video{width:96px}.story.playing{grid-template-columns:1fr}.story.playing video{width:100%;max-width:320px}.urow{grid-template-columns:1fr auto}.urow .path{grid-column:1/-1}.brand small{display:none}.chan select{max-width:150px}.batch-head .upd{margin-left:0;flex-basis:100%}}
 </style>
@@ -1326,7 +1347,7 @@ const current=()=>state.profiles.find(p=>p.name===state.profile)||{label:state.p
 async function post(url,body){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'ui'},body:JSON.stringify({profile:state.profile,...body})});const j=await r.json().catch(()=>({ok:false,error:'HTTP '+r.status}));if(!j.ok)throw new Error(j.error||'Gagal');return j}
 const media=p=>'/media?path='+encodeURIComponent(p);
 const fmtTime=s=>s?new Date(s).toLocaleString('id-ID',{timeZone:'Asia/Jakarta',dateStyle:'medium',timeStyle:'short'}):'';
-let state=null, openVideos=new Set(), openCaps=new Set(), igCaps=new Map();
+let state=null, openVideos=new Set(), openCaps=new Set(), igCaps=new Map(), openSkillLogs=new Set();
 const fmtDate=sec=>new Date(sec*1000).toLocaleDateString('id-ID',{timeZone:'Asia/Jakarta',dateStyle:'medium'});
 const hhmm=s=>String(s.hour).padStart(2,'0')+'.'+String(s.minute).padStart(2,'0');
 
@@ -1582,6 +1603,7 @@ function render(){
       b.agent?pill(b.agent+(b.model?' · '+b.model:'')):null,el('span',{class:'muted xs upd'},'diperbarui '+fmtTime(b.updated))),
     b.request?el('div',{class:'batch-req',title:b.request},'Prompt: '+b.request):null,
     b.log?el('pre',{},b.log):null,
+    b.skill_log?el('details',{class:'skill-log',open:openSkillLogs.has(b.path)||null,ontoggle:e=>{e.target.open?openSkillLogs.add(b.path):openSkillLogs.delete(b.path)}},el('summary',{},'Log penggunaan skill'),el('div',{class:'xs muted'},'Laporan agent; bukan verifikasi independen.'),el('pre',{},b.skill_log)):null,
     el('div',{class:'batch-body'},b.stories.length?b.stories.map(s=>renderStory(s,b)):el('div',{class:'empty'},b.status==='running'?'Riset & naskah sedang dikerjakan agent…':'Belum ada cerita')))};
   put($('#batches'),...(live.length?live.map(card):[el('section',{class:'card empty'},'Belum ada produksi. Klik "Buat video" untuk mulai.')]),
     ...(arch.length?[el('details',{class:'archive'},el('summary',{},'Arsip dari checkout utama ('+arch.length+')'),...arch.map(card))]:[]));
@@ -1643,7 +1665,7 @@ async function openSettings(){
     g==='TikTok'?el('div',{class:'xs muted'},'Redirect URI di app TikTok: ',el('code',{},settings.redirect)):null,
     g==='Instagram'?el('div',{class:'xs muted'},'Redirect URI untuk app Meta (Facebook Login for Business → Valid OAuth Redirect URIs): ',el('code',{},settings.instagram_redirect),
       '. Configuration ID adalah ID konfigurasi Facebook Login for Business; jika diisi, login memakai konfigurasi itu dan menggantikan daftar izin (scope). Port diganti? Samakan juga INSTAGRAM_REDIRECT_PORT di .env agar port Docker ikut.'):null)),
-    el('fieldset',{id:'provBox'}),el('fieldset',{id:'orderBox'}),el('fieldset',{id:'acctBox'}));
+    el('fieldset',{id:'provBox'}),el('fieldset',{id:'acctBox'}),el('fieldset',{id:'orderBox'}));
   orderDraft=null;
   renderProviders();renderOrder();renderAccounts();
   $('#setDlg').showModal();
