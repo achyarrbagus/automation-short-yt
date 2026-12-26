@@ -33,7 +33,7 @@ the download icon -> "Audience retention".
 
 Name the single biggest leak and one change for it. Not a list of five. Then, only if asked, the
 rest. And if the hook leak is healthy and the slide is flat, say the video is fine and the problem
-is packaging - send them to `/yt-package`.
+is packaging - send them to the `yt-package` skill.
 
 ## The gate
 

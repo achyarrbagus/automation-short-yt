@@ -14,10 +14,10 @@ A plan that does not fit the week is a list of regrets. Ask two questions before
 
 ## Before you write
 
-1. Read `~/.claude/youtube/voice.md` if it exists. That is the user's voice profile: how they talk
+1. Read `~/.agents/youtube/voice.md` if it exists (fall back to the legacy `~/.claude/youtube/voice.md`). That is the user's voice profile: how they talk
    on camera, the words they never use, who they are talking to, what they will not claim. If it
    does not exist, ask for **three of their own videos**, read or transcribe them, infer the voice,
-   and write the file. A script in the wrong voice is worse than no script, because they have to
+   and write it to `~/.agents/youtube/voice.md`. A script in the wrong voice is worse than no script, because they have to
    read it out loud.
 2. Never invent a number, a result or a source. If a figure would strengthen it and you do not have
    one, ask for it or write the line without it.
@@ -28,7 +28,7 @@ A plan that does not fit the week is a list of regrets. Ask two questions before
   channel's own analytics say is best - ask for that, do not assume Tuesday.
 - **One cheap one.** Built from something that exists: a clip, a reaction, a follow-up to the
   comment that got the most replies last week.
-- **Shorts from the anchor.** Three, cut from the long video, not written separately. `/yt-shorts`
+- **Shorts from the anchor.** Three, cut from the long video, not written separately. The `yt-shorts` skill
   finds them.
 
 Three uploads on a seven-day week, not seven. A plan that posts daily is not a plan anyone
