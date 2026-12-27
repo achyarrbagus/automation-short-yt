@@ -194,6 +194,37 @@ class MainTest(unittest.TestCase):
         store.save_provider(name, {'type': 'openai', 'base_url': 'https://api.example.com/v1',
                                    'api_key': 'sk-test-key', 'models': list(models)})
 
+    def test_upload_queues_tiktok_post_after_each_youtube_upload(self):
+        # TikTok goes through the owner's browser: the run only queues; the host worker posts at the YouTube time.
+        self.behave('codex', "for i in (2, 3):\n    (pathlib.Path(os.environ['FAKE_OUT']) / f'story-{i}').mkdir(parents=True, exist_ok=True)\n"
+                             "    (pathlib.Path(os.environ['FAKE_OUT']) / f'story-{i}' / 'manifest.json').write_text('{}')\n")
+        commands = []
+        real_run = run_daily.subprocess.run
+
+        def run(command, *args, **kwargs):
+            if any('upload_youtube' in str(part) or 'tiktok' in str(part) for part in command):
+                commands.append(' '.join(map(str, command)))
+                return mock.MagicMock(returncode=0)
+            return real_run(command, *args, **kwargs)
+        queued = []
+
+        def queue_upload(name, rel, now=False):
+            queued.append((name, rel, now, len(commands)))
+            if len(queued) == 2:
+                raise ValueError('worker gone')  # one TikTok failure must not stop the others
+            return 'TikTok: diantrekan'
+        argv = ['run_daily.py', '--date', '2026-12-25', '--batch', 't', '--agent', 'codex', '--upload']
+        out = io.StringIO()
+        with mock.patch.object(run_daily.subprocess, 'run', run), mock.patch.object(sys, 'argv', argv), \
+                mock.patch.object(run_daily.tiktok_browser, 'queue_upload', queue_upload), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            run_daily.main()
+        self.assertEqual(len(commands), 3)
+        self.assertFalse([c for c in commands if 'tiktok' in c])
+        self.assertEqual([(q[0], Path(q[1]).parent.name, q[2], q[3]) for q in queued],
+                         [('ch', 'story-1', False, 1), ('ch', 'story-2', False, 2), ('ch', 'story-3', False, 3)])
+        self.assertIn('worker gone', out.getvalue())
+
     def test_auto_mode_runs_order(self):
         os.environ['CLAUDE_CODE_OAUTH_TOKEN'] = 'envtoken123'
         order.save([{'kind': 'agent', 'name': 'codex'}, {'kind': 'agent', 'name': 'claude'}])

@@ -42,6 +42,7 @@ import accounts  # noqa: E402
 import order  # noqa: E402
 import instagram  # noqa: E402
 import tiktok  # noqa: E402
+import tiktok_browser  # noqa: E402
 import scheduler as daily  # noqa: E402
 
 _lock = threading.Lock()
@@ -84,10 +85,12 @@ def save_jobs(jobs):
     os.replace(tmp, JOBS)
 
 
-def start_job(kind, command, log, **info):
-    """Run command detached; the shell appends the exit code so status survives UI restarts."""
+def start_job(kind, command, log, then=None, **info):
+    """Run command detached; the shell appends the exit code so status survives UI restarts.
+    then runs only after command succeeded, and its own failure does not change the job's result."""
     log.parent.mkdir(parents=True, exist_ok=True)
-    shell = f'{shlex.join(command)}; echo "{EXIT_MARK} $?"'
+    follow = f' && {{ {shlex.join(then)} || true; }}' if then else ''
+    shell = f'{shlex.join(command)}{follow}; echo "{EXIT_MARK} $?"'
     with log.open('a', encoding='utf-8') as f:
         offset = f.tell()  # logs such as login logs are reused; this job's output starts here
         f.write(f'$ {shlex.join(command)}\n')
@@ -213,12 +216,12 @@ def story_info(story):
     has_video = video.is_file() and video.suffix.lower() == '.mp4'
     poster = next((p for p in (story / 'poster.jpg', story / 'review.jpg') if p.exists()), None)
     uploads = {}
-    for name in ('upload-state.json', 'private-test-state.json', tiktok.STATE_FILE, instagram.STATE_FILE,
-                 instagram.TEST_STATE_FILE):
+    for name in ('upload-state.json', 'private-test-state.json', tiktok.STATE_FILE, tiktok_browser.STATE_FILE,
+                 instagram.STATE_FILE, instagram.TEST_STATE_FILE):
         state = read_json(story / name) if (story / name).exists() else None
         if isinstance(state, dict):
             uploads[name] = state
-        elif name == instagram.STATE_FILE and (story / name).exists():
+        elif name in (instagram.STATE_FILE, tiktok_browser.STATE_FILE) and (story / name).exists():
             uploads[name] = {'status': 'unreadable'}  # never offer a new publish over a state nobody can read
     info.update({
         'title': data.get('title'),
@@ -528,26 +531,110 @@ def upload(profile, manifest_rel, mode, caption=None):
         if when <= dt.datetime.now(dt.timezone.utc):
             raise ValueError(f'Jadwal {publish} sudah lewat; pilih private atau public')
     command = [sys.executable, '-u', 'scripts/upload_youtube.py', '--profile', profile['name'], *flags[mode], manifest_rel]
-    return start_job('upload', command, manifest.with_name('ui-upload.log'), manifest=manifest_rel, mode=mode,
+    then = None
+    if mode != 'private' and tiktok_browser.auto_post(profile):
+        # The TikTok worker posts it at the YouTube time (now for public).
+        then = [sys.executable, '-u', 'scripts/tiktok_browser.py', 'queue', '--profile', profile['name'],
+                *(['--now'] if mode == 'public' else []), manifest_rel]
+    return start_job('upload', command, manifest.with_name('ui-upload.log'), then=then, manifest=manifest_rel, mode=mode,
                      profile=profile['name'])
 
 
 def tiktok_linked(profile):
-    return bool((profile['tiktok'] or {}).get('open_id')) and tiktok.token_path(profile).exists()
+    return bool(tiktok_browser.linked_username(profile))
+
+
+def tiktok_worker():
+    """Worker status per profile and the reason it is unreachable; the status holds no session data."""
+    try:
+        return tiktok_browser.call('/status', timeout=2).get('profiles') or {}, None
+    except ValueError as error:
+        return {}, str(error)
+
+
+def tiktok_worker_profile(profile):
+    """This profile's worker status; raises ValueError while the worker is unreachable."""
+    return (tiktok_browser.call('/status', timeout=2).get('profiles') or {}).get(profile['name']) or {}
+
+
+def tiktok_info(profile, worker, error):
+    linked = tiktok_browser.linked_username(profile)
+    status = worker.get(profile['name']) or {}
+    login = status.get('login') or {}
+    pending = login.get('username') if login.get('status') == 'awaiting_confirm' and login.get('username') != linked else None
+    return {'linked': bool(linked), 'username': linked, 'pending': pending, 'auto_post': tiktok_browser.auto_post(profile), 'session': bool(status.get('session')),
+            'running': status.get('running'), 'manifest': status.get('manifest'), 'worker_error': error,
+            'screen': store.setting('TIKTOK_SCREEN_URL'),
+            'login': {'status': login.get('status'), 'message': login.get('message', '')} if login else None}
 
 
 def upload_tiktok(profile, manifest, manifest_rel):
     if not tiktok_linked(profile):
-        raise ValueError(f'TikTok {profile["label"]} belum login')
+        raise ValueError(f'TikTok {profile["label"]} belum terhubung; login dan konfirmasi akun di kartu TikTok')
     if any(part.startswith('archive-') for part in Path(manifest_rel).parts):
         raise ValueError('Video arsip tidak bisa diunggah dari sini')
     if manifest.with_name(tiktok.STATE_FILE).exists():
-        raise ValueError('Video ini sudah pernah dikirim ke TikTok')
-    if running_job(lambda j: j['kind'] == 'upload' and j.get('manifest') == manifest_rel):
-        raise ValueError('Upload video ini sedang berjalan')
-    command = [sys.executable, '-u', 'scripts/tiktok.py', 'upload', '--profile', profile['name'], manifest_rel]
-    return start_job('upload', command, manifest.with_name('ui-tiktok.log'), manifest=manifest_rel, mode='tiktok',
-                     profile=profile['name'])
+        raise ValueError('Video ini sudah dikirim sebagai draft lewat TikTok API lama; periksa inbox TikTok dulu')
+    state = tiktok_browser.read_state(manifest)
+    if state and state.get('status') not in tiktok_browser.RETRYABLE:
+        raise ValueError(tiktok_browser.REFUSED.get(state.get('status'), 'Status TikTok video ini tidak terbaca; periksa dulu'))
+    if tiktok_worker_profile(profile).get('running'):
+        raise ValueError('Browser TikTok profil ini masih dipakai; selesaikan atau tutup browsernya dulu')
+    tiktok_browser.call('/prepare', {'profile': profile['name'], 'manifest': manifest_rel})
+
+
+def confirm_tiktok(profile, username):
+    login = tiktok_worker_profile(profile).get('login') or {}
+    if not username or login.get('status') != 'awaiting_confirm' or login.get('username') != username:
+        raise ValueError('Akun TikTok ini belum terbaca dari browser; login dulu')
+    linked = profiles.raw(profile['name']).get('tiktok') or {}
+    profiles.update(profile['name'], tiktok={**linked, 'browser_username': username})
+
+
+def set_tiktok_auto(profile, enabled):
+    """Post YouTube uploads to TikTok too, at the YouTube time, through the TikTok worker."""
+    if enabled and not tiktok_linked(profile):
+        raise ValueError('TikTok belum terhubung untuk profil ini; login dan konfirmasi akun dulu')
+    linked = profiles.raw(profile['name']).get('tiktok') or {}
+    profiles.update(profile['name'], tiktok={**linked, 'auto_post': bool(enabled)})
+
+
+def disconnect_tiktok(profile):
+    tiktok_browser.call('/disconnect', {'profile': profile['name']})
+    # Old API data stays in place (migration); only the browser link goes.
+    linked = {k: v for k, v in (profiles.raw(profile['name']).get('tiktok') or {}).items() if k != 'browser_username'}
+    profiles.update(profile['name'], tiktok=linked or None)
+
+
+def tiktok_video_state(profile, manifest_rel, action):
+    """After the owner checked TikTok: mark the video as posted, or set its state aside to prepare it again."""
+    manifest = inside_outputs(manifest_rel)
+    if manifest.name != 'manifest.json' or not manifest.is_file():
+        raise ValueError('Manifest tidak ditemukan')
+    if profiles.owner(manifest) != profile['name']:
+        raise ValueError(f'Video ini bukan milik profile {profile["label"]}')
+    state = tiktok_browser.read_state(manifest)
+    if not state:
+        raise ValueError('Tidak ada status TikTok untuk video ini')
+    job = tiktok_worker_profile(profile)
+    if job.get('running') == 'prepare' and job.get('manifest') == manifest_rel:
+        raise ValueError('Penyiapan TikTok video ini masih berjalan; tutup browsernya dulu')
+    status = state.get('status')
+    if status in ('published_by_user', 'published'):
+        raise ValueError('Video ini sudah ditandai terbit di TikTok')
+    if action == 'published':
+        if status not in ('uploading', 'ready', 'closed', 'uncertain', 'posting'):
+            raise ValueError('Video ini belum pernah diunggah ke TikTok')
+        tiktok_browser.write_state(manifest, 'published_by_user', 'Ditandai terbit oleh pemilik setelah memeriksa TikTok',
+                                   username=state.get('username'))
+        return
+    stamp = dt.datetime.now(ZONE).strftime('%Y%m%d-%H%M%S')
+    path = manifest.with_name(tiktok_browser.STATE_FILE)
+    backup, n = path.with_name(f'tiktok-browser-state.cleared-{stamp}.json'), 1
+    while backup.exists():
+        n += 1
+        backup = path.with_name(f'tiktok-browser-state.cleared-{stamp}-{n}.json')
+    path.rename(backup)
 
 
 def instagram_linked(profile):
@@ -725,7 +812,7 @@ def save_order(rows):
 def delete_profile(profile):
     # Only a profile that never authorized and never produced anything; others are edited by hand.
     if profile['channel_id'] or profile['token'].exists() or tiktok_linked(profile) or \
-            instagram.token_path(profile).exists():
+            tiktok_browser.has_session(profile['name']) or instagram.token_path(profile).exists():
         raise ValueError('Channel yang sudah login tidak bisa dihapus dari UI')
     if profile['outputs'].exists() and any(profile['outputs'].iterdir()):
         raise ValueError('Profile ini sudah punya hasil produksi; hapus manual jika memang perlu')
@@ -737,10 +824,9 @@ def start_auth(profile, platform='youtube'):
         raise ValueError('Login lain masih berjalan; selesaikan atau tunggu 5 menit')
     log = OUTPUTS / 'ui-auth' / f'{profile["name"]}-{platform}.log'
     if platform == 'tiktok':
-        if not (tiktok.env('TIKTOK_CLIENT_KEY') and tiktok.env('TIKTOK_CLIENT_SECRET')):
-            raise ValueError('Isi TikTok client key dan secret di Pengaturan dulu')
-        command = [sys.executable, '-u', 'scripts/tiktok.py', 'auth', '--profile', profile['name']]
-        return start_job('auth', command, log, profile=profile['name'], platform='tiktok')
+        # The worker opens the browser; the owner watches it on the screen URL (noVNC in the container).
+        tiktok_browser.call('/login', {'profile': profile['name']})
+        return None
     if platform == 'instagram':
         if not instagram.configured():
             raise ValueError('Isi Meta app ID dan secret Instagram di Pengaturan dulu')
@@ -818,13 +904,13 @@ def account_login_status():
 
 
 def profile_list():
+    worker, worker_error = tiktok_worker()
     return [{'name': p['name'], 'label': p['label'], 'topic': p['topic'], 'language': p['language'],
              'form': {k: p[k] for k in ('label', 'topic', 'brief', 'language', 'elevenlabs_voice_id', 'category_id',
                                        'language_code', 'slots', 'hour', 'minute')},
              'auto': p['auto'], 'channel_id': p['channel_id'], 'authorized': bool(p['channel_id']) and p['token'].exists(),
              'auth': auth_status(p['name'], 'youtube'),
-             'tiktok': {'linked': tiktok_linked(p), 'label': (p['tiktok'] or {}).get('label', ''),
-                        'auth': auth_status(p['name'], 'tiktok')},
+             'tiktok': tiktok_info(p, worker, worker_error),
              'instagram': instagram_info(p)}
             for p in profiles.all_profiles()]
 
@@ -882,7 +968,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({'ok': False, 'error': str(error), 'profiles': profiles.names()}, 400)
             return self.send_json({'now': now().isoformat(timespec='seconds'), 'agents': AGENTS,
                                    'providers': provider_list(), 'profiles': profile_list(), 'profile': profile['name'], 'categories': CATEGORIES,
-                                   'tiktok_app': bool(tiktok.env('TIKTOK_CLIENT_KEY') and tiktok.env('TIKTOK_CLIENT_SECRET')),
                                    'instagram_app': instagram.configured(),
                                    'batches': batches(profile), 'uploads': uploads_log(profile),
                                    'scheduler': scheduler_info(profile), 'accounts': accounts.describe(),
@@ -890,7 +975,7 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == '/api/settings':
             return self.send_json({'ok': True, 'settings': store.describe(), 'agents': AGENTS,
                                    'providers': store.describe_providers(), 'provider_types': store.PROVIDER_TYPES,
-                                   'redirect': tiktok.redirect_uri(), 'instagram_redirect': instagram_redirect(),
+                                   'instagram_redirect': instagram_redirect(),
                                    'accounts': accounts.describe(), 'order': order_info(),
                                    'account_login': account_login_status()})
         if url.path == '/api/models':
@@ -968,6 +1053,18 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/api/upload':
                 job = upload(profile, str(data.get('manifest', '')), data.get('mode'), data.get('caption'))
                 return self.send_json({'ok': True, 'job': job})
+            if self.path == '/api/tiktok/confirm':
+                confirm_tiktok(profile, str(data.get('username', '')))
+                return self.send_json({'ok': True})
+            if self.path == '/api/tiktok/auto':
+                set_tiktok_auto(profile, data.get('enabled') is True)
+                return self.send_json({'ok': True})
+            if self.path == '/api/tiktok/disconnect':
+                disconnect_tiktok(profile)
+                return self.send_json({'ok': True})
+            if self.path in ('/api/tiktok/published', '/api/tiktok/clear-state'):
+                tiktok_video_state(profile, str(data.get('manifest', '')), self.path.rsplit('/', 1)[1])
+                return self.send_json({'ok': True})
             if self.path == '/api/instagram/select':
                 if running_job(lambda j: j['kind'] == 'upload' and str(j.get('mode', '')).startswith('instagram')
                                and j.get('profile') == profile['name']):
@@ -1372,12 +1469,23 @@ function renderChannel(){
       p.channel_id?el('span',{class:'id'},p.channel_id):null),
     el('div',{class:'row'},el('button',{class:'sm'+(p.authorized?'':' primary'),onclick:()=>startAuth(p,'youtube'),disabled:busy},p.authorized?'Login ulang':'Login YouTube')),
     authInfo(p.auth,'YouTube'));
+  const ttOff=!!t.running||!!t.worker_error, ttLogin=t.login||{};
   const tt=el('div',{class:'plat tt'},
-    el('div',{class:'plat-name'},platIco('tt'),'TikTok',el('span',{class:'pill',style:'margin-left:auto'},'draft')),
-    el('div',{class:'status'},t.linked?pill(t.label||'Terhubung','ok','check'):pill('Belum terhubung','','x')),
-    el('div',{class:'row'},el('button',{class:'sm',onclick:()=>startAuth(p,'tiktok'),disabled:busy||!state.tiktok_app},t.linked?'Login ulang':'Login TikTok')),
-    state.tiktok_app?null:el('div',{class:'xs muted'},'Isi client key dan secret TikTok di ',el('a',{href:'#',onclick:e=>{e.preventDefault();openSettings()}},'Pengaturan'),' untuk mengaktifkan.'),
-    authInfo(t.auth,'TikTok'));
+    el('div',{class:'plat-name'},platIco('tt'),'TikTok',el('span',{class:'pill',style:'margin-left:auto'},'browser')),
+    el('div',{class:'status'},t.linked?pill('@'+t.username,'ok','check'):pill('Belum terhubung','','x'),
+      t.linked&&!t.session&&!t.worker_error?pill('perlu login ulang','bad'):null,
+      t.running?el('span',{class:'pill warn'},el('span',{class:'dot pulse'}),t.running==='login'?'browser login terbuka':'browser terbuka'):null),
+    t.worker_error?el('div',{class:'ig-note warn'},t.worker_error):null,
+    t.pending&&!t.running?el('div',{class:'ig-pick'},el('div',{class:'ig-note'},'Browser login sebagai @'+t.pending+'. Pastikan ini akun TikTok channel '+p.label+'.'),
+      el('button',{class:'sm primary',onclick:()=>ttConfirm(p,t.pending),disabled:!!t.worker_error},'Hubungkan @'+t.pending)):null,
+    ttLogin.status==='failed'&&!t.running?el('div',{class:'ig-note bad'},ttLogin.message):
+      ttLogin.status==='running'&&t.running==='login'?el('div',{class:'ig-note'},ttLogin.message):null,
+    t.running&&t.screen?el('a',{class:'sm',href:t.screen,target:'_blank',rel:'noopener'},'Buka layar browser'):null,
+    el('div',{class:'row'},el('button',{class:'sm',onclick:()=>startAuth(p,'tiktok'),disabled:busy||ttOff},t.linked?'Login ulang':'Login TikTok'),
+      t.linked||t.session?el('button',{class:'sm ghost danger',onclick:()=>ttDisconnect(p),disabled:ttOff},'Putuskan'):null),
+    t.linked?el('label',{class:'xs muted',style:'display:flex;gap:6px;align-items:center'},
+      el('input',{type:'checkbox',checked:!!t.auto_post,onchange:e=>ttAuto(p,e.target)}),
+      'Post otomatis ke TikTok setelah upload YouTube (ikut jadwal YouTube)'):null);
   const cands=ig.candidates||[], igKnown=ig.linked||cands.length||ig.username;
   const igCard=el('div',{class:'plat ig'},
     el('div',{class:'plat-name'},platIco('ig'),'Instagram',el('span',{class:'pill',style:'margin-left:auto'},'Reels')),
@@ -1410,12 +1518,26 @@ async function igDisconnect(p){
   if(!confirm('Putuskan Instagram'+(u?' @'+u:'')+' dari '+p.label+'?\n\nToken dihapus dari komputer ini; publikasi berikutnya butuh login ulang. Reel yang sudah tayang tidak terpengaruh.'))return;
   try{await post('/api/instagram/disconnect',{});toast('Instagram diputuskan');refresh()}catch(e){toast(e.message)}
 }
+async function ttConfirm(p,u){
+  if(!confirm('Hubungkan TikTok @'+u+' ke '+p.label+'?\n\nVideo channel ini hanya disiapkan di akun ini; jika browser login ke akun lain, penyiapan dihentikan.'))return;
+  try{await post('/api/tiktok/confirm',{username:u});toast('TikTok @'+u+' terhubung');refresh()}catch(e){toast(e.message)}
+}
+async function ttAuto(p,box){
+  const on=box.checked;
+  if(on&&!confirm('Post otomatis ke TikTok @'+(p.tiktok||{}).username+'?\n\nSetiap video yang diupload ke YouTube (terjadwal, public, atau oleh scheduler) juga diposting PUBLIC ke TikTok pada jam tayang YouTube, tanpa diperiksa dulu. Worker TikTok harus berjalan (otomatis di container app) dan browser akan terbuka sendiri saat posting.')){box.checked=false;return}
+  try{await post('/api/tiktok/auto',{enabled:on});toast(on?'Post otomatis TikTok aktif':'Post otomatis TikTok mati');refresh()}catch(e){box.checked=!on;toast(e.message)}
+}
+async function ttDisconnect(p){
+  const u=(p.tiktok||{}).username;
+  if(!confirm('Putuskan TikTok'+(u?' @'+u:'')+' dari '+p.label+'?\n\nSesi browser channel ini dihapus; penyiapan berikutnya butuh login ulang. Video yang sudah terbit tidak terpengaruh.'))return;
+  try{await post('/api/tiktok/disconnect',{});toast('TikTok diputuskan');refresh()}catch(e){toast(e.message)}
+}
 async function startAuth(p,platform){
   const msg=platform==='instagram'?'Mulai login Instagram untuk '+p.label+'?\n\nTombol "Buka halaman login" akan muncul di kartu Instagram. Login dengan akun Facebook yang mengelola Page tertaut ke akun Instagram Professional channel ini, lalu izinkan semua akses yang diminta. Jika ada beberapa akun Instagram, pilih salah satu di kartu setelah login.':
-    platform==='tiktok'?'Mulai login TikTok untuk '+p.label+'?\n\nTombol "Buka halaman login" akan muncul di kartu TikTok. Login ke akun TikTok channel ini dan izinkan upload video. Video dikirim sebagai draft ke inbox TikTok; kamu publish sendiri dari aplikasi.':
+    platform==='tiktok'?'Buka browser login TikTok untuk '+p.label+'?\n\nBrowser terbuka; lihat dan pakai lewat tombol Buka layar browser di kartu TikTok. Login ke akun TikTok channel ini dan selesaikan verifikasi sendiri. Setelah akun terbaca, browser tertutup dan kartu TikTok meminta konfirmasi akunnya.':
     'Mulai login Google untuk '+p.label+'?\n\nTombol "Buka halaman login" akan muncul di kartu YouTube. Pilih akun dan channel yang benar. Jika channel ID sudah tercatat, token hanya disimpan bila channelnya cocok.';
   if(!confirm(msg))return;
-  try{await post('/api/auth',{platform});toast('Klik "Buka halaman login" di kartu channel');refresh()}catch(e){toast(e.message)}
+  try{await post('/api/auth',{platform});toast(platform==='tiktok'?'Browser login TikTok dibuka; klik Buka layar browser':'Klik "Buka halaman login" di kartu channel');refresh()}catch(e){toast(e.message)}
 }
 async function delProfile(p){
   if(!confirm('Hapus profile '+p.label+'? (Hanya file profile; belum ada token atau video.)'))return;
@@ -1484,6 +1606,9 @@ function renderStory(s,batch){
     pill('Instagram · '+igv[0],igv[1]));
   if(igt)pills.push(igt.status==='ready'?pill('Uji OK (belum tayang)','ok','check'):igt.status==='failed'?pill('Uji Instagram gagal','bad'):
     pill(s.uploading_mode==='instagram-test'?'Uji Instagram berjalan':'Uji Instagram terhenti','warn'));
+  const tb=s.uploads['tiktok-browser-state.json'], tbOpen=t.running==='prepare'&&t.manifest===s.manifest, tbv=tb?TT_STATES[tb.status]||[tb.status,'warn']:null;
+  if(tbv)pills.push(pill('TikTok · '+(tbOpen&&!['ready','uploading','preparing','posting'].includes(tb.status)?'browser masih terbuka':
+    tb.status==='queued'&&tb.post_at?tbv[0]+' '+fmtTime(new Date(tb.post_at*1000).toISOString()):tbv[0]),tbv[1]));
   if(s.uploading)pills.push(el('span',{class:'pill warn'},el('span',{class:'dot pulse'}),'mengunggah…'));
   const ready=!batch.archived&&s.video&&s.valid==='ok'&&!s.uploading;
   const canIg=ready&&ig.linked&&!ig.expired&&(!igs||igs.status==='failed');
@@ -1499,17 +1624,23 @@ function renderStory(s,batch){
   const ytBtns=[canYt&&!priv?el('button',{class:'sm',onclick:()=>doUpload(s,'private')},'Private'):null,
     canYt?el('button',{class:'sm',onclick:()=>doUpload(s,'schedule')},'Jadwalkan'):null,
     canYt?el('button',{class:'sm primary',onclick:()=>doUpload(s,'public')},'Public sekarang'):null].filter(Boolean);
-  const ttBtn=ready&&!tt&&t.linked?el('button',{class:'sm',onclick:()=>doUpload(s,'tiktok')},'Kirim draft'):null;
+  const canTt=ready&&!tt&&t.linked&&!t.running&&!t.worker_error&&(!tb||TT_RETRY.includes(tb.status));
+  const ttChecked=tb&&!tbOpen&&['uploading','ready','closed','uncertain','posting'].includes(tb.status)&&!t.worker_error;
+  const ttBtns=[canTt?el('button',{class:'sm',onclick:()=>doUpload(s,'tiktok')},tb?'Siapkan ulang':'Siapkan di TikTok'):null,
+    ttChecked?el('button',{class:'sm',onclick:()=>ttVideo(s,'published')},'Sudah terbit'):null,
+    ttChecked?el('button',{class:'sm ghost danger',onclick:()=>ttVideo(s,'clear-state')},'Hapus status (sudah dicek)'):null,
+    tb&&tb.status==='queued'&&!tbOpen?el('button',{class:'sm ghost danger',onclick:()=>ttVideo(s,'cancel')},'Batalkan post otomatis'):null].filter(Boolean);
+  const ttNote=tb&&tb.message&&!['published_by_user','published'].includes(tb.status)?el('div',{class:tbv[1]==='bad'?'ig-err':'xs muted'},'TikTok: '+tb.message):null;
   const actions=el('div',{class:'actions'},
     ytBtns.length?el('div',{class:'act'},el('span',{class:'act-label'},platIco('yt'),'YouTube'),ytBtns):null,
-    ttBtn?el('div',{class:'act'},el('span',{class:'act-label'},platIco('tt'),'TikTok'),ttBtn):null,
+    ttBtns.length?el('div',{class:'act'},el('span',{class:'act-label'},platIco('tt'),'TikTok'),ttBtns):null,
     igBtns.length?el('div',{class:'act'},el('span',{class:'act-label'},platIco('ig'),'Instagram'),igBtns):null,
     playing?el('button',{class:'sm ghost',onclick:toggle},'Tutup video'):null);
   return el('div',{class:'story'+(playing?' playing':'')},thumb,el('div',{style:'min-width:0'},
     el('h3',{},s.title),
     s.publish_at?el('div',{class:'meta'},'Jadwal tayang: '+fmtTime(s.publish_at)):null,
     el('div',{class:'pills'},pills),
-    igErr,
+    igErr,ttNote,
     ...pipe(s.stages),
     actions.childNodes.length?actions:null,
     el('div',{class:'more'},
@@ -1517,6 +1648,20 @@ function renderStory(s,batch){
       s.caption&&t.linked?el('details',{class:'caption'},el('summary',{},'Caption TikTok'),el('pre',{},s.caption),
         el('button',{class:'sm',style:'margin-top:8px',onclick:()=>navigator.clipboard.writeText(s.caption).then(()=>toast('Caption disalin'),()=>toast('Gagal menyalin'))},ic('copy'),'Salin caption')):null,
       s.sources.length?el('details',{},el('summary',{},s.sources.length+' sumber'),el('ul',{class:'sources small'},s.sources.map(u=>el('li',{},el('a',{href:u,target:'_blank',rel:'noopener'},u))))):null)));
+}
+// [label, pill class] per tiktok_browser status; TT_RETRY mirrors tiktok_browser.RETRYABLE.
+const TT_STATES={preparing:['menyiapkan','warn'],uploading:['mengunggah di browser','warn'],ready:['siap, periksa browser lalu Post','warn'],
+  closed:['browser ditutup, cek TikTok','warn'],uncertain:['tidak pasti, cek TikTok','warn'],published_by_user:['ditandai terbit','ok'],
+  queued:['post otomatis','warn'],posting:['memposting otomatis','warn'],published:['terbit otomatis','ok'],
+  failed:['gagal','bad'],needs_login:['perlu login ulang','bad'],captcha:['perlu verifikasi','bad'],unreadable:['status tidak terbaca','bad']};
+const TT_RETRY=['queued','preparing','failed','needs_login','captcha'];
+async function ttVideo(s,action){
+  const u=(current().tiktok||{}).username||'';
+  const ask=action==='published'?'Tandai "'+s.title+'" sudah terbit di TikTok @'+u+'?\n\nPastikan dulu videonya memang ada di profil TikTok. Setelah ditandai, video ini tidak bisa disiapkan lagi.':
+    'Hapus status TikTok untuk "'+s.title+'"?\n\nPeriksa dulu profil TikTok @'+u+': jika video ini sudah terbit di sana, JANGAN hapus; pilih Sudah terbit. Setelah dihapus, video bisa disiapkan lagi dan bisa terbit dua kali. File status lama disimpan sebagai cadangan.';
+  if(action==='cancel'){if(!confirm('Batalkan post otomatis TikTok untuk "'+s.title+'"?'))return;action='clear-state'}
+  else if(!confirm(ask))return;
+  try{await post('/api/tiktok/'+action,{manifest:s.manifest});toast(action==='published'?'Ditandai terbit':'Status TikTok dihapus (cadangan disimpan)');refresh()}catch(e){toast(e.message)}
 }
 function igView(st,mode){
   // [label, pill class, needs a manual check]
@@ -1562,12 +1707,13 @@ async function doUpload(s,mode){
   }
   const label={private:'PRIVATE (tidak terlihat publik)',schedule:'TERJADWAL, tayang public '+fmtTime(s.publish_at),public:'PUBLIC SEKARANG, langsung tayang di channel'}[mode];
   const p=current();
-  const msg=mode==='tiktok'?'Kirim "'+s.title+'" sebagai DRAFT ke inbox TikTok '+((p.tiktok||{}).label||p.label)+'?\n\nBelum tayang: buka aplikasi TikTok, tempel caption, lalu publish. Maks 5 draft tertunda per 24 jam.':
-    'Upload "'+s.title+'" ke channel '+p.label+' ('+p.channel_id+') sebagai '+label+'?';
+  const msg=mode==='tiktok'?'Siapkan "'+s.title+'" di TikTok @'+(p.tiktok||{}).username+'?\n\nBrowser terbuka (lihat lewat Buka layar browser), memilih video dan mengisi caption, lalu BERHENTI sebelum Post. Periksa, klik Post sendiri, lalu tutup browser. Aplikasi tidak bisa memastikan hasilnya; setelah memeriksa profil TikTok, klik Sudah terbit.':
+    'Upload "'+s.title+'" ke channel '+p.label+' ('+p.channel_id+') sebagai '+label+'?'+
+    (mode!=='private'&&(p.tiktok||{}).auto_post?'\n\nSetelah itu video juga diposting PUBLIC ke TikTok @'+p.tiktok.username+(mode==='public'?' sekarang.':' pada jam tayang yang sama.'):'');
   if(!confirm(msg))return;
-  try{await post('/api/upload',{manifest:s.manifest,mode});toast('Upload dimulai');refresh()}catch(e){toast(e.message)}
+  try{await post('/api/upload',{manifest:s.manifest,mode});toast(mode==='tiktok'?'Browser TikTok dibuka; klik Buka layar browser':'Upload dimulai');refresh()}catch(e){toast(e.message)}
 }
-const MODES={private:'private',schedule:'terjadwal',public:'public',tiktok:'TikTok draft',instagram:'Instagram Reel','instagram-test':'Uji Instagram','instagram-check':'Periksa Instagram'};
+const MODES={private:'private',schedule:'terjadwal',public:'public',tiktok:'TikTok (browser)',instagram:'Instagram Reel','instagram-test':'Uji Instagram','instagram-check':'Periksa Instagram'};
 function render(){
   if(!state)return;
   $('#clock').textContent=fmtTime(state.now)+' WIB';
@@ -1646,7 +1792,7 @@ $('#addForm').onsubmit=async e=>{
     const r=await post('/api/profile/create',body);$('#addDlg').close();e.target.reset();
     profile=r.profile;try{localStorage.setItem('profile',profile)}catch(_){}state=null;await refresh();
     toast('Channel dibuat. Login YouTube dari kartu channel saat siap.')}catch(err){toast(err.message)}};
-const SET_GROUPS=[['TikTok',['TIKTOK_CLIENT_KEY','TIKTOK_CLIENT_SECRET']],['Instagram',['INSTAGRAM_APP_ID','INSTAGRAM_APP_SECRET','INSTAGRAM_REDIRECT_PORT','INSTAGRAM_CONFIG_ID']],['ElevenLabs',['ELEVENLABS_API_KEY','ELEVENLABS_VOICE_ID','ELEVENLABS_MODEL_ID']]];
+const SET_GROUPS=[['Instagram',['INSTAGRAM_APP_ID','INSTAGRAM_APP_SECRET','INSTAGRAM_REDIRECT_PORT','INSTAGRAM_CONFIG_ID']],['ElevenLabs',['ELEVENLABS_API_KEY','ELEVENLABS_VOICE_ID','ELEVENLABS_MODEL_ID']]];
 let settings=null, cleared=new Set();
 async function openSettings(){
   try{const r=await fetch('/api/settings');settings=await r.json();if(!settings.ok)throw new Error(settings.error||'Gagal')}catch(e){return toast(e.message)}
@@ -1662,7 +1808,6 @@ async function openSettings(){
     return el('div',{class:'field'},el('span',{class:'row'},s.label,src(s)),el('div',{class:'set-row'},input,clear));
   };
   put($('#setBody'),SET_GROUPS.map(([g,keys])=>el('fieldset',{},el('legend',{},g),keys.map(k=>field(by[k])),
-    g==='TikTok'?el('div',{class:'xs muted'},'Redirect URI di app TikTok: ',el('code',{},settings.redirect)):null,
     g==='Instagram'?el('div',{class:'xs muted'},'Redirect URI untuk app Meta (Facebook Login for Business → Valid OAuth Redirect URIs): ',el('code',{},settings.instagram_redirect),
       '. Configuration ID adalah ID konfigurasi Facebook Login for Business; jika diisi, login memakai konfigurasi itu dan menggantikan daftar izin (scope). Port diganti? Samakan juga INSTAGRAM_REDIRECT_PORT di .env agar port Docker ikut.'):null)),
     el('fieldset',{id:'provBox'}),el('fieldset',{id:'acctBox'}),el('fieldset',{id:'orderBox'}));

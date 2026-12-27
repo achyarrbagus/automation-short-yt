@@ -24,7 +24,7 @@ services:
       - ${HOME}/.local/share/opencode/auth.json:/root/.local/share/opencode/auth.json:ro
     profiles: ["automation"]
 
-  # The studio app: web UI, production engine and daily scheduler in one container.
+  # The studio app: web UI, production engine, daily scheduler and TikTok browser worker in one container.
   app:
     image: animation-short-automation:latest
     build: .
@@ -39,14 +39,19 @@ services:
       OAUTH_BIND_ADDR: 0.0.0.0
       OAUTH_NO_BROWSER: "1"
       YOUTUBE_OAUTH_PORT: "8766"
+      # TikTok browser worker in this container (scripts/app_start.sh), listening on 127.0.0.1 only.
+      TIKTOK_WORKER_URL: http://127.0.0.1:8767
+      # noVNC view of the container screen where the TikTok browser opens.
+      TIKTOK_SCREEN_URL: http://127.0.0.1:6080/vnc.html?autoconnect=1&resize=scale
+    shm_size: 1gb
     ports:
       - "127.0.0.1:8765:8765"
       - "127.0.0.1:8766:8766"
-      - "127.0.0.1:${TIKTOK_REDIRECT_PORT:-3455}:${TIKTOK_REDIRECT_PORT:-3455}"
+      - "127.0.0.1:6080:6080"
       - "127.0.0.1:${INSTAGRAM_REDIRECT_PORT:-3456}:${INSTAGRAM_REDIRECT_PORT:-3456}"
     volumes:
       - ./:/workspace
       - ${HOME}/.codex/auth.json:/root/.codex/auth.json:ro
       - ${HOME}/.local/share/opencode/auth.json:/root/.local/share/opencode/auth.json:ro
-    entrypoint: ["python", "-u", "scripts/web_ui.py", "--host", "0.0.0.0", "--port", "8765"]
+    entrypoint: ["sh", "scripts/app_start.sh"]
     restart: unless-stopped

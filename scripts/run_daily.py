@@ -17,6 +17,7 @@ import accounts
 import order
 import profiles
 import store
+import tiktok_browser
 
 ROOT = Path(__file__).resolve().parent.parent
 ZONE = ZoneInfo('Asia/Jakarta')
@@ -309,13 +310,13 @@ If it is a complete narration script, use it as the narration, editing only for 
         if args.public_now:
             command.append('--public-now')
         subprocess.run(command + [str(manifest)], check=True)
-    if not (profile['tiktok'] or {}).get('open_id'):
-        return
-    # TikTok drafts wait in the creator's inbox; a failure there must not undo the YouTube uploads.
-    failed = [m for m in manifests if subprocess.run([sys.executable, str(ROOT / 'scripts/tiktok.py'), 'upload',
-              '--profile', profile['name'], str(m)]).returncode]
-    if failed:
-        raise SystemExit(f'TikTok draft upload failed for {len(failed)} video(s)')
+        # TikTok goes through the browser worker: queue it for the worker, which posts at the
+        # YouTube time when the profile turned on automatic posting. A TikTok problem never stops the run.
+        try:
+            rel = manifest.relative_to(ROOT) if manifest.is_relative_to(ROOT) else manifest
+            print(tiktok_browser.queue_upload(profile['name'], str(rel), args.public_now))
+        except ValueError as error:
+            print(f'TikTok: gagal diantrekan: {error}')
 
 
 if __name__ == '__main__':

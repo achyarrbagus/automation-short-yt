@@ -13,6 +13,7 @@ import instagram  # noqa: E402
 import order  # noqa: E402
 import profiles  # noqa: E402
 import store  # noqa: E402
+import tiktok_browser  # noqa: E402
 import web_ui  # noqa: E402
 
 # Recorded from codex 0.180.0 `login --device-auth`, colour codes included.
@@ -534,6 +535,169 @@ class InstagramTest(TempStoreTest):
         self.assertEqual(story['uploads'][instagram.STATE_FILE]['status'], 'publishing')
         self.assertEqual(story['ig_caption'], 'Judul\n\nIsi')
         self.assertEqual(json.loads(settings)['instagram_redirect'], 'http://localhost:3456/callback/')
+
+
+class TikTokBrowserTest(TempStoreTest):
+    """The TikTok card and video actions talk to the host worker; the worker itself is a fake here."""
+
+    def setUp(self):
+        super().setUp()
+        for patcher in (mock.patch.object(store, 'LEGACY_PROFILES', self.root / 'profiles'),
+                        mock.patch.object(profiles, 'ROOT', self.root),
+                        mock.patch.object(profiles, 'CREDENTIALS', self.root / 'credentials'),
+                        mock.patch.object(web_ui, 'OUTPUTS', self.root / 'outputs'),
+                        mock.patch.object(tiktok_browser, 'call', side_effect=self.worker)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        (self.root / 'credentials').mkdir()
+        profiles.create('p', {'label': 'P', 'topic': 't', 'channel_id': '', 'auto': False,
+                              'tiktok': {'open_id': 'old-api', 'label': 'Old'}})
+        story = self.root / 'outputs' / 'p' / '2026-12-25' / 'story-1'
+        story.mkdir(parents=True)
+        self.manifest = story / 'manifest.json'
+        self.manifest.write_text(json.dumps({'title': 'Judul', 'description': 'Isi', 'video': 'final.mp4'}))
+        self.manifest_rel = 'outputs/p/2026-12-25/story-1/manifest.json'
+        self.state = self.manifest.with_name(tiktok_browser.STATE_FILE)
+        self.calls = []
+        self.status = {'p': {'session': False, 'running': None, 'manifest': None, 'login': None}}
+
+    def worker(self, path, body=None, timeout=5):
+        self.calls.append((path, body))
+        if self.status is None:
+            raise ValueError(tiktok_browser.HINT)
+        return {'ok': True, 'profiles': self.status} if path == '/status' else {'ok': True}
+
+    def link(self):
+        profiles.update('p', tiktok={'open_id': 'old-api', 'label': 'Old', 'browser_username': 'me'})
+
+    def test_api_login_is_not_a_browser_link(self):
+        info = next(p for p in web_ui.profile_list() if p['name'] == 'p')['tiktok']
+        self.assertFalse(info['linked'])
+        with self.assertRaisesRegex(ValueError, 'belum terhubung'):
+            web_ui.upload(profiles.load('p'), self.manifest_rel, 'tiktok')
+
+    def test_login_needs_no_client_key(self):
+        web_ui.start_auth(profiles.load('p'), 'tiktok')
+        self.assertEqual(self.calls, [('/login', {'profile': 'p'})])
+
+    def test_confirm_only_the_account_the_browser_read(self):
+        post = serve(self)
+        status, body = post('/api/tiktok/confirm', {'profile': 'p', 'username': 'me'})
+        self.assertEqual(status, 400)
+        self.status['p']['login'] = {'status': 'awaiting_confirm', 'username': 'me'}
+        status, body = post('/api/tiktok/confirm', {'profile': 'p', 'username': 'someone'})
+        self.assertEqual(status, 400)
+        status, body = post('/api/tiktok/confirm', {'profile': 'p', 'username': 'me'})
+        self.assertEqual((status, body['ok']), (200, True))
+        # Old API data stays for the migration.
+        self.assertEqual(profiles.raw('p')['tiktok'], {'open_id': 'old-api', 'label': 'Old', 'browser_username': 'me'})
+        info = next(p for p in web_ui.profile_list() if p['name'] == 'p')['tiktok']
+        self.assertEqual((info['linked'], info['username'], info['pending']), (True, 'me', None))
+
+    def test_prepare_sends_relative_manifest_to_worker(self):
+        self.link()
+        web_ui.upload(profiles.load('p'), self.manifest_rel, 'tiktok')
+        self.assertEqual(self.calls[-1], ('/prepare', {'profile': 'p', 'manifest': self.manifest_rel}))
+
+    def test_prepare_refusals(self):
+        self.link()
+        for status in ('ready', 'closed', 'uncertain', 'published_by_user', 'uploading'):
+            self.state.write_text(json.dumps({'status': status}))
+            with self.assertRaises(ValueError):
+                web_ui.upload(profiles.load('p'), self.manifest_rel, 'tiktok')
+        self.state.write_text(json.dumps({'status': 'captcha'}))
+        self.status['p']['running'] = 'login'
+        with self.assertRaisesRegex(ValueError, 'masih'):
+            web_ui.upload(profiles.load('p'), self.manifest_rel, 'tiktok')
+        self.status['p']['running'] = None
+        web_ui.upload(profiles.load('p'), self.manifest_rel, 'tiktok')
+        self.assertEqual(self.calls[-1][0], '/prepare')
+        self.manifest.with_name('tiktok-upload-state.json').write_text('{"status": "sent_to_inbox"}')
+        with self.assertRaisesRegex(ValueError, 'API'):
+            web_ui.upload(profiles.load('p'), self.manifest_rel, 'tiktok')
+
+    def test_disconnect_keeps_api_data(self):
+        self.link()
+        post = serve(self)
+        status, body = post('/api/tiktok/disconnect', {'profile': 'p'})
+        self.assertEqual((status, body['ok']), (200, True))
+        self.assertEqual(self.calls[-1], ('/disconnect', {'profile': 'p'}))
+        self.assertEqual(profiles.raw('p')['tiktok'], {'open_id': 'old-api', 'label': 'Old'})
+
+    def test_disconnect_fails_closed_when_worker_down(self):
+        self.link()
+        self.status = None
+        status, body = serve(self)('/api/tiktok/disconnect', {'profile': 'p'})
+        self.assertEqual(status, 400)
+        self.assertIn('tiktok_browser.py serve', body['error'])
+        self.assertEqual(profiles.raw('p')['tiktok']['browser_username'], 'me')
+
+    def test_mark_published_and_clear_state(self):
+        self.link()
+        post = serve(self)
+        body = {'profile': 'p', 'manifest': self.manifest_rel}
+        self.state.write_text(json.dumps({'status': 'ready'}))
+        self.status['p'].update(running='prepare', manifest=self.manifest_rel)
+        self.assertEqual(post('/api/tiktok/published', body)[0], 400)
+        self.assertEqual(post('/api/tiktok/clear-state', body)[0], 400)
+        self.status['p'].update(running=None, manifest=None)
+        self.state.write_text(json.dumps({'status': 'closed'}))
+        status, _ = post('/api/tiktok/published', body)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(self.state.read_text())['status'], 'published_by_user')
+        self.assertEqual(post('/api/tiktok/clear-state', body)[0], 400)  # a post the owner confirmed stays
+        self.state.write_text(json.dumps({'status': 'uncertain'}))
+        status, _ = post('/api/tiktok/clear-state', body)
+        self.assertEqual(status, 200)
+        self.assertFalse(self.state.exists())
+        self.assertEqual(len(list(self.manifest.parent.glob('tiktok-browser-state.cleared-*.json'))), 1)
+
+    def test_auto_post_toggle_needs_linked_account(self):
+        with self.assertRaisesRegex(ValueError, 'belum terhubung'):
+            web_ui.set_tiktok_auto(profiles.load('p'), True)
+        self.link()
+        web_ui.set_tiktok_auto(profiles.load('p'), True)
+        self.assertEqual(profiles.raw('p')['tiktok'], {'open_id': 'old-api', 'label': 'Old', 'browser_username': 'me',
+                                                       'auto_post': True})
+        self.assertTrue(next(p for p in web_ui.profile_list() if p['name'] == 'p')['tiktok']['auto_post'])
+        web_ui.set_tiktok_auto(profiles.load('p'), False)
+        self.assertFalse(profiles.raw('p')['tiktok']['auto_post'])
+
+    def test_youtube_upload_queues_tiktok_only_when_auto_post_is_on(self):
+        self.link()
+        profiles.update('p', channel_id='UC1')
+        token = profiles.load('p')['token']
+        token.parent.mkdir(parents=True, exist_ok=True)
+        token.write_text('{}')
+        jobs = []
+        with mock.patch.object(web_ui, 'start_job', side_effect=lambda kind, command, log, then=None, **info:
+                               jobs.append((command, then))):
+            web_ui.upload(profiles.load('p'), self.manifest_rel, 'public')
+            web_ui.set_tiktok_auto(profiles.load('p'), True)
+            web_ui.upload(profiles.load('p'), self.manifest_rel, 'public')
+            web_ui.upload(profiles.load('p'), self.manifest_rel, 'private')
+        self.assertIsNone(jobs[0][1])
+        self.assertEqual(jobs[1][1][2:], ['scripts/tiktok_browser.py', 'queue', '--profile', 'p', '--now', self.manifest_rel])
+        self.assertIsNone(jobs[2][1])
+
+    def test_queued_and_posted_states(self):
+        self.link()
+        tiktok_browser.write_state(self.manifest, 'published', username='me')
+        for action in ('published', 'clear-state'):
+            with self.assertRaisesRegex(ValueError, 'sudah'):
+                web_ui.tiktok_video_state(profiles.load('p'), self.manifest_rel, action)
+        tiktok_browser.write_state(self.manifest, 'posting', username='me')  # the worker died after Post
+        web_ui.tiktok_video_state(profiles.load('p'), self.manifest_rel, 'published')
+        self.assertEqual(tiktok_browser.read_state(self.manifest)['status'], 'published_by_user')
+
+    def test_worker_down_shows_hint_on_card(self):
+        self.status = None
+        info = next(p for p in web_ui.profile_list() if p['name'] == 'p')['tiktok']
+        self.assertIn('tiktok_browser.py serve', info['worker_error'])
+
+    def test_story_lists_browser_state(self):
+        self.state.write_text(json.dumps({'status': 'ready', 'message': 'Periksa'}))
+        self.assertEqual(web_ui.story_info(self.manifest.parent)['uploads'][tiktok_browser.STATE_FILE]['status'], 'ready')
 
 
 if __name__ == '__main__':

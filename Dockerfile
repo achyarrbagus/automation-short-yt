@@ -1,6 +1,6 @@
 FROM node:22-trixie-slim
 ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 LEMO_ANGLE=swiftshader IS_SANDBOX=1
-RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv python3-pip ffmpeg git ca-certificates curl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv python3-pip ffmpeg git ca-certificates curl xvfb x11vnc novnc python3-websockify && rm -rf /var/lib/apt/lists/*
 RUN npm install --global @openai/codex @anthropic-ai/claude-code
 # Devin CLI: the installer links the binary into /root/.local/bin, then starts the interactive `devin setup` sign-in,
 # which fails without a terminal. Accounts sign in from the UI instead, so only the installed binary is checked.
@@ -11,5 +11,7 @@ WORKDIR /workspace
 COPY requirements.txt /tmp/requirements.txt
 RUN python3 -m venv /opt/app-venv && /opt/app-venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt -r /opt/lemo-opuscar/requirements.txt && ln -s /opt/app-venv /opt/lemo-opuscar/.venv
 ENV PATH="/opt/app-venv/bin:${PATH}"
+# Full Chromium for the TikTok browser worker (scripts/tiktok_browser.py), shown on the Xvfb screen.
+RUN python -m playwright install --with-deps chromium
 RUN npm install --global @opencode/cli@2.5.1
 ENTRYPOINT ["python", "scripts/run_daily.py"]
