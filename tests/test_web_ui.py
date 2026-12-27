@@ -599,6 +599,16 @@ class TikTokBrowserTest(TempStoreTest):
         web_ui.upload(profiles.load('p'), self.manifest_rel, 'tiktok')
         self.assertEqual(self.calls[-1], ('/prepare', {'profile': 'p', 'manifest': self.manifest_rel}))
 
+    def test_post_now_posts_without_waiting_for_youtube(self):
+        self.link()
+        # A queued automatic post can be posted early; the worker then records it, so the queue skips it.
+        self.state.write_text(json.dumps({'status': 'queued', 'post_at': 9999999999}))
+        web_ui.upload(profiles.load('p'), self.manifest_rel, 'tiktok-post')
+        self.assertEqual(self.calls[-1], ('/prepare', {'profile': 'p', 'manifest': self.manifest_rel, 'post': True}))
+        self.state.write_text(json.dumps({'status': 'published'}))
+        with self.assertRaises(ValueError):
+            web_ui.upload(profiles.load('p'), self.manifest_rel, 'tiktok-post')
+
     def test_prepare_refusals(self):
         self.link()
         for status in ('ready', 'closed', 'uncertain', 'published_by_user', 'uploading'):

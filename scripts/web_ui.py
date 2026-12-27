@@ -500,15 +500,15 @@ def generate(profile, agent, count, request='', model=''):
 
 def upload(profile, manifest_rel, mode, caption=None):
     flags = {'private': ['--private-test'], 'schedule': [], 'public': ['--public-now']}
-    if mode not in flags and mode not in ('tiktok', 'instagram', 'instagram-test', 'instagram-check'):
+    if mode not in flags and mode not in ('tiktok', 'tiktok-post', 'instagram', 'instagram-test', 'instagram-check'):
         raise ValueError('Mode upload tidak valid')
     manifest = inside_outputs(manifest_rel)
     if manifest.name != 'manifest.json' or not manifest.is_file():
         raise ValueError('Manifest tidak ditemukan')
     if profiles.owner(manifest) != profile['name']:
         raise ValueError(f'Video ini bukan milik profile {profile["label"]}')
-    if mode == 'tiktok':
-        return upload_tiktok(profile, manifest, manifest_rel)
+    if mode in ('tiktok', 'tiktok-post'):
+        return upload_tiktok(profile, manifest, manifest_rel, mode == 'tiktok-post')
     if mode == 'instagram-check':
         return check_instagram(profile, manifest, manifest_rel)
     if mode in ('instagram', 'instagram-test'):
@@ -568,7 +568,7 @@ def tiktok_info(profile, worker, error):
             'login': {'status': login.get('status'), 'message': login.get('message', '')} if login else None}
 
 
-def upload_tiktok(profile, manifest, manifest_rel):
+def upload_tiktok(profile, manifest, manifest_rel, post=False):
     if not tiktok_linked(profile):
         raise ValueError(f'TikTok {profile["label"]} belum terhubung; login dan konfirmasi akun di kartu TikTok')
     if any(part.startswith('archive-') for part in Path(manifest_rel).parts):
@@ -580,7 +580,8 @@ def upload_tiktok(profile, manifest, manifest_rel):
         raise ValueError(tiktok_browser.REFUSED.get(state.get('status'), 'Status TikTok video ini tidak terbaca; periksa dulu'))
     if tiktok_worker_profile(profile).get('running'):
         raise ValueError('Browser TikTok profil ini masih dipakai; selesaikan atau tutup browsernya dulu')
-    tiktok_browser.call('/prepare', {'profile': profile['name'], 'manifest': manifest_rel})
+    # post: publish to Everyone now, as the automatic post would, instead of stopping before Post.
+    tiktok_browser.call('/prepare', {'profile': profile['name'], 'manifest': manifest_rel, **({'post': True} if post else {})})
 
 
 def confirm_tiktok(profile, username):
@@ -1626,7 +1627,8 @@ function renderStory(s,batch){
     canYt?el('button',{class:'sm primary',onclick:()=>doUpload(s,'public')},'Public sekarang'):null].filter(Boolean);
   const canTt=ready&&!tt&&t.linked&&!t.running&&!t.worker_error&&(!tb||TT_RETRY.includes(tb.status));
   const ttChecked=tb&&!tbOpen&&['uploading','ready','closed','uncertain','posting'].includes(tb.status)&&!t.worker_error;
-  const ttBtns=[canTt?el('button',{class:'sm',onclick:()=>doUpload(s,'tiktok')},tb?'Siapkan ulang':'Siapkan di TikTok'):null,
+  const ttBtns=[canTt?el('button',{class:'sm',onclick:()=>doUpload(s,'tiktok')},tb&&tb.status!=='queued'?'Siapkan ulang':'Siapkan di TikTok'):null,
+    canTt?el('button',{class:'sm primary',onclick:()=>doUpload(s,'tiktok-post')},'Post sekarang'):null,
     ttChecked?el('button',{class:'sm',onclick:()=>ttVideo(s,'published')},'Sudah terbit'):null,
     ttChecked?el('button',{class:'sm ghost danger',onclick:()=>ttVideo(s,'clear-state')},'Hapus status (sudah dicek)'):null,
     tb&&tb.status==='queued'&&!tbOpen?el('button',{class:'sm ghost danger',onclick:()=>ttVideo(s,'cancel')},'Batalkan post otomatis'):null].filter(Boolean);
@@ -1707,13 +1709,15 @@ async function doUpload(s,mode){
   }
   const label={private:'PRIVATE (tidak terlihat publik)',schedule:'TERJADWAL, tayang public '+fmtTime(s.publish_at),public:'PUBLIC SEKARANG, langsung tayang di channel'}[mode];
   const p=current();
-  const msg=mode==='tiktok'?'Siapkan "'+s.title+'" di TikTok @'+(p.tiktok||{}).username+'?\n\nBrowser terbuka (lihat lewat Buka layar browser), memilih video dan mengisi caption, lalu BERHENTI sebelum Post. Periksa, klik Post sendiri, lalu tutup browser. Aplikasi tidak bisa memastikan hasilnya; setelah memeriksa profil TikTok, klik Sudah terbit.':
+  const msg=mode==='tiktok-post'?'Post "'+s.title+'" ke TikTok @'+(p.tiktok||{}).username+' SEKARANG?\n\nVideo langsung diposting PUBLIC (Everyone) tanpa menunggu YouTube dan tanpa diperiksa dulu'+
+      ((s.uploads['tiktok-browser-state.json']||{}).status==='queued'?'; post otomatis terjadwalnya diganti dengan ini':'')+'. Browser bisa dilihat lewat Buka layar browser.':
+    mode==='tiktok'?'Siapkan "'+s.title+'" di TikTok @'+(p.tiktok||{}).username+'?\n\nBrowser terbuka (lihat lewat Buka layar browser), memilih video dan mengisi caption, lalu BERHENTI sebelum Post. Periksa, klik Post sendiri, lalu tutup browser. Aplikasi tidak bisa memastikan hasilnya; setelah memeriksa profil TikTok, klik Sudah terbit.':
     'Upload "'+s.title+'" ke channel '+p.label+' ('+p.channel_id+') sebagai '+label+'?'+
     (mode!=='private'&&(p.tiktok||{}).auto_post?'\n\nSetelah itu video juga diposting PUBLIC ke TikTok @'+p.tiktok.username+(mode==='public'?' sekarang.':' pada jam tayang yang sama.'):'');
   if(!confirm(msg))return;
-  try{await post('/api/upload',{manifest:s.manifest,mode});toast(mode==='tiktok'?'Browser TikTok dibuka; klik Buka layar browser':'Upload dimulai');refresh()}catch(e){toast(e.message)}
+  try{await post('/api/upload',{manifest:s.manifest,mode});toast(mode==='tiktok-post'?'Posting ke TikTok dimulai':mode==='tiktok'?'Browser TikTok dibuka; klik Buka layar browser':'Upload dimulai');refresh()}catch(e){toast(e.message)}
 }
-const MODES={private:'private',schedule:'terjadwal',public:'public',tiktok:'TikTok (browser)',instagram:'Instagram Reel','instagram-test':'Uji Instagram','instagram-check':'Periksa Instagram'};
+const MODES={private:'private',schedule:'terjadwal',public:'public',tiktok:'TikTok (browser)','tiktok-post':'Post TikTok',instagram:'Instagram Reel','instagram-test':'Uji Instagram','instagram-check':'Periksa Instagram'};
 function render(){
   if(!state)return;
   $('#clock').textContent=fmtTime(state.now)+' WIB';
